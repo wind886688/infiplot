@@ -17,26 +17,30 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  // Voice is now optional — when the server runs StepFun, the client omits
-  // the ~220KB Xiaomi reference audio and sends stepfunVoiceId /
-  // voiceDescription instead (saves Fast Origin Transfer bandwidth). The
-  // engine's resolveVoice re-provisions on a provider mismatch. We only
-  // require the beat text + SOMETHING to synthesize from.
-  const VALID_TTS_PROVIDERS = ["xiaomi", "stepfun"];
+  // Voice is now optional — when the server runs StepFun (or Fish), the client
+  // omits the ~220KB Xiaomi reference audio and sends stepfunVoiceId /
+  // fishSlot / voiceDescription instead (saves Fast Origin Transfer
+  // bandwidth). The engine's resolveVoice re-provisions on a provider
+  // mismatch. We only require the beat text + SOMETHING to synthesize from.
+  // `narrator: true` needs neither: the server picks its own narrator timbre.
+  const VALID_TTS_PROVIDERS = ["xiaomi", "stepfun", "fish"];
   const hasInvalidVoiceProvider =
     !!body.voice?.provider && !VALID_TTS_PROVIDERS.includes(body.voice.provider);
   const hasVoice =
     !!body.voice?.provider && VALID_TTS_PROVIDERS.includes(body.voice.provider);
   const hasFallback =
-    !!body.stepfunVoiceId || !!body.voiceDescription;
+    !!body.stepfunVoiceId || !!body.fishSlot || !!body.voiceDescription;
   if (
     !body.beat?.id ||
     !body.beat?.line ||
     hasInvalidVoiceProvider ||
-    (!hasVoice && !hasFallback)
+    (!body.narrator && !hasVoice && !hasFallback)
   ) {
     return NextResponse.json(
-      { error: "beat.id and beat.line are required, plus either voice.provider (xiaomi|stepfun) or stepfunVoiceId/voiceDescription" },
+      {
+        error:
+          "beat.id and beat.line are required, plus either voice.provider (xiaomi|stepfun|fish), narrator, or stepfunVoiceId/fishSlot/voiceDescription",
+      },
       { status: 400 },
     );
   }

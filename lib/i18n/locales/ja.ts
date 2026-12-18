@@ -243,6 +243,7 @@ export const ja = {
       unmute: "ミュート解除",
       closeNudge: "ヒントを閉じる",
       silenceNudge: "効果に満足できない/よく音が出ない？ご自身の API Key を入力してみてください",
+      serverTtsMissing: "サーバーにボイスサービスの設定がありません — 設定でご自身の API Key を追加してください",
       back: "戻る",
     },
 
@@ -341,6 +342,7 @@ export const ja = {
     tts: {
       title: "ボイスモデル",
       description: 'ご自身の <span class="text-clay-800">Xiaomi MiMo API Key</span> を入力すると、ボイスはブラウザのローカルで合成されます。Keyはローカルにのみ保存され、サーバーを経由することはありません。MiMo TTSは現在<span class="text-clay-800">期間限定で無料</span>となっており、申請すればすぐに使用できます。',
+      noServerTtsNote: "ご自身のKeyを入力しない場合、サーバーの共有音声（サーバー側で既に設定済み）を使用します — 同じ効果で、申請は不要です。",
       keyType: "Key タイプ",
       payg: "従量課金",
       paygSub: "sk-で始まる",

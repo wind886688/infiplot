@@ -216,6 +216,19 @@ export type CharacterVoice =
       /** TTS model used at synth time (step-tts-mini / step-tts-2 / stepaudio-2.5-tts). */
       model: string;
       mimeType: string;
+    }
+  | {
+      provider: "fish";
+      /** Fish Audio cloned-voice id (its `reference_id`). Comes from the 21-slot
+       *  roster in lib/tts-client/fish.ts (旁白 + 男/女 × 老年/中年/青年/少年/
+       *  童年 × 主角/配角) and is minted by whoever owns the Fish account, so
+       *  provision is a pure function (no network, no clip). */
+      referenceId: string;
+      /** TTS model used at synth time (s3-pro-free / s2.1-pro-free / ...). */
+      model: string;
+      mimeType: string;
+      /** 槽位 id（narrator / m_mid_lead …），只用于日志与排错。 */
+      slot?: string;
     };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -278,6 +291,9 @@ export type Character = {
    *  server runs StepFun, and lets the server normalize an off-provider voice
    *  without a fresh provision. Validated against the catalog at synth time. */
   stepfunVoiceId?: string;
+  /** Fish Audio 槽位 id（narrator / m_mid_lead / f_young_extra …）。由
+   *  CharacterDesigner 从固定名册里挑，服务端据此解析成 reference_id。 */
+  fishSlot?: string;
 } & CharacterPersona;
 
 /** A single beat's synthesized audio, attached to the response. */
@@ -467,6 +483,9 @@ export type TtsConfig = {
   apiKey: string;
   /** Base model name; adapter derives "-voicedesign" / "-voiceclone" suffixes. */
   speechModel: string;
+  /** Fish only: slot id → reference_id overrides (from TTS_VOICE_MAP). Slots
+   *  absent here fall back to the roster defaults in lib/tts-client/fish.ts. */
+  voiceMap?: Record<string, string>;
 };
 
 /** Which TTS provider the server is configured for (inferred from TtsConfig's
@@ -476,7 +495,7 @@ export type TtsConfig = {
  *  when the server runs StepFun (saving Fast Origin Transfer bandwidth).
  *  `null` means no server-side TTS (silent). BYO client TTS takes precedence
  *  over this signal. */
-export type TtsProvider = "stepfun" | "xiaomi" | null;
+export type TtsProvider = "stepfun" | "xiaomi" | "fish" | null;
 
 // /api/tts-provider — lightweight GET returning the server's TTS provider so
 // the client can shape beat-audio request bodies accordingly (see fetchBeatAudio
@@ -628,6 +647,12 @@ export type BeatAudioRequest = {
    *  prebaked card). Honored directly when the server runs StepFun, skipping
    *  both the keyword scorer and a network provision. */
   stepfunVoiceId?: string;
+  /** Pre-selected Fish slot id (from a live CharacterDesigner pick). Honored
+   *  directly when the server runs Fish, skipping the keyword scorer. */
+  fishSlot?: string;
+  /** 旁白请求：用固定旁白音色合成 `beat.line`（旁白文本放在 line 里）。
+   *  为 true 时忽略 voice / fishSlot / stepfunVoiceId。 */
+  narrator?: boolean;
 };
 
 export type BeatAudioResponse = {

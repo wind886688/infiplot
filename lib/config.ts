@@ -8,6 +8,7 @@ import type {
   TtsConfig,
 } from "@infiplot/types";
 import { validateUpstreamUrl, normalizeBaseUrl } from "./byoProxy";
+import { isFish } from "@infiplot/tts-client";
 
 const VALID_PROTOCOLS = [
   "openai_compatible",
@@ -64,7 +65,31 @@ function loadTtsConfig(): TtsConfig | undefined {
   // Missing any → TTS disabled (game runs silently).
   if (!baseUrl || !apiKey || !speechModel) return undefined;
 
-  return { baseUrl, apiKey, speechModel };
+  return { baseUrl, apiKey, speechModel, voiceMap: parseVoiceMap() };
+}
+
+// Fish Audio slot overrides. Optional — the roster in lib/tts-client/fish.ts
+// already carries a default reference_id per slot, so a plain Fish setup needs
+// only the TTS_BASE_URL / TTS_API_KEY / TTS_SPEECH_MODEL trio. TTS_VOICE_MAP
+// lets an account swap any slot without a code change:
+//   TTS_VOICE_MAP={"narrator":"abc123","m_mid_lead":"def456"}
+function parseVoiceMap(): Record<string, string> | undefined {
+  const raw = readOptionalVar("TTS_VOICE_MAP");
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) out[k] = v.trim();
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  } catch {
+    console.warn("[config] TTS_VOICE_MAP is not valid JSON — ignored");
+    return undefined;
+  }
 }
 
 export function loadEngineConfig(): EngineConfig {
@@ -92,6 +117,23 @@ export function loadEngineConfig(): EngineConfig {
     imageTimeoutMs: readOptionalPositiveInt("IMAGE_TIMEOUT_MS"),
     imageHedgeMs: readOptionalPositiveInt("IMAGE_HEDGE_MS"),
   };
+}
+
+/**
+ * Engine config for an API request. A BYO client (clientTts:true) owns Xiaomi
+ * synthesis, so server TTS is normally dropped. Fish is the exception: its
+ * "provisioning" is a local slot → reference-id lookup (no network, no key
+ * usage), and keeping it lets CharacterDesigner pick a fishSlot for every new
+ * character. Without that pick the cards carry no slot, and if the browser's
+ * own Xiaomi key fails and the client falls back to server synthesis, the
+ * server can only score the description heuristically (age/gender defaults
+ * misfire on orphans and template descriptions).
+ */
+export function loadRequestEngineConfig(clientTts?: boolean): EngineConfig {
+  const base = loadEngineConfig();
+  if (clientTts !== true) return base;
+  if (base.tts && isFish(base.tts)) return base;
+  return { ...base, tts: undefined };
 }
 
 // ── BYOK (Bring Your Own Key) ────────────────────────────────────────────

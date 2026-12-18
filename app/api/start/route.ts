@@ -1,7 +1,7 @@
 import { startSession } from "@infiplot/engine";
 import type { SceneStreamEvent, StartRequest } from "@infiplot/types";
 import { NextResponse } from "next/server";
-import { loadEngineConfig } from "@/lib/config";
+import { loadRequestEngineConfig } from "@/lib/config";
 import { requireUser } from "@/lib/supabase/guard";
 
 function formatSSE(event: SceneStreamEvent | { type: string; [k: string]: unknown }): string {
@@ -50,8 +50,7 @@ export async function POST(req: Request) {
   const acceptsSSE = req.headers.get("accept")?.includes("text/event-stream");
 
   try {
-    const base = loadEngineConfig();
-    const config = body.clientTts === true ? { ...base, tts: undefined } : base;
+    const config = loadRequestEngineConfig(body.clientTts === true);
 
     if (!acceptsSSE) {
       const result = await startSession(config, body);

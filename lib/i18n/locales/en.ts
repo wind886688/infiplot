@@ -225,6 +225,7 @@ Dreamy watercolor style with soft tones and nostalgic atmosphere
       unmute: "Unmute",
       closeNudge: "Close hint",
       silenceNudge: "Poor quality/often silent? Try entering your own API Key",
+      serverTtsMissing: "Server has no voice service configured — add your own API Key in Settings",
       back: "Back",
     },
 
@@ -310,6 +311,7 @@ Dreamy watercolor style with soft tones and nostalgic atmosphere
     tts: {
       title: "Voice Model",
       description: 'Enter your own <span class="text-clay-800">Xiaomi MiMo API Key</span>. Voice synthesis runs locally in your browser, and the key is saved locally and never sent to the server. MiMo TTS is currently <span class="text-clay-800">free for a limited time</span>—just apply to use it.',
+      noServerTtsNote: "Without your own key, voices use the server's shared voice pool (already configured server-side) — same effect, no application needed.",
       keyType: "Key Type",
       payg: "Pay-as-you-go",
       paygSub: "Starts with sk-",

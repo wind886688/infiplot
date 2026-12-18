@@ -8,7 +8,10 @@ import type {
   StoryState,
   WriterPlan,
 } from "@infiplot/types";
-import { formatStepfunCatalogForPrompt } from "@infiplot/tts-client";
+import {
+  formatFishSlotCatalogForPrompt,
+  formatStepfunCatalogForPrompt,
+} from "@infiplot/tts-client";
 
 // ══════════════════════════════════════════════════════════════════════
 //  Output-language directive — appended to user messages so the AI's
@@ -274,13 +277,54 @@ ${formatStepfunCatalogForPrompt()}
 
 不要输出 JSON 以外的任何文本。`;
 
+// JSON-contract tail for the Fish path. Same core output, but Fish speaks with
+// CLONED references (21 account-owned slots: 旁白 + 男/女 × 老年/中年/青年/
+// 少年/童年 × 主角/配角), so the model buckets the character by
+// gender × age × 主角/配角 instead of inventing a timbre. The voiceDescription
+// is still written — it documents the character and drives the keyword
+// fallback when the pick is rejected.
+const CHARACTER_DESIGNER_TAIL_FISH = `
+
+**Fish 音色槽位选择（必做）：**
+除 voiceDescription 外，你还必须从下列 Fish 音色槽位中，为本角色挑选一个与 voiceDescription 描绘的「同一个人」最贴合的槽位，并把它的 id 填入 fishSlot。清单：
+${formatFishSlotCatalogForPrompt()}
+
+挑选原则：
+- fishSlot 必须是上表里某个 id，原样复制（例如 m_mid_lead、f_young_extra）。
+- 性别必须一致：男性角色选 m_ 开头，女性角色选 f_ 开头。
+- 年龄优先：先看角色设定和 voiceDescription 里的明确年龄（例如“约8岁”“十七岁”“70岁老者”），按下面对应档位选；没有明说再按身份、外貌、气质判断。
+  - child＝童年（约12岁及以下：儿童、幼童、小学生）
+  - teen＝少年（约13–19岁：初中生、高中生、少年、少女）
+  - young＝青年（约20–34岁：年轻男女、小伙子、姑娘）
+  - middle＝中年（约35–59岁：中年人、大叔、阿姨、熟女、御姐）
+  - old＝老年（约60岁及以上：老人、老者、爷爷、奶奶）
+- 主角（主要角色：戏份最多、推动剧情、故事围绕他/她展开——男主、女主、核心对手或关键伙伴）选 _lead；其余配角、路人、只出场一两次的角色选 _extra；拿不准时选 _extra。
+- 旁白由系统单独用 narrator 槽位朗读，你不能把角色设成 narrator。
+- 不允许编造清单外的 id，也不允许留空。
+
+必须输出严格 JSON：
+{
+  "visualDescription": "English visual card, comma-separated tags...",
+  "voiceDescription": "中文音色卡，以性别开头...",
+  "fishSlot": "清单内某个 id"
+}
+
+不要输出 JSON 以外的任何文本。`;
+
 /** Build the CharacterDesigner system prompt, provider-aware.
- *  - stepfun:false → identical to the historical Xiaomi/no-TTS prompt.
- *  - stepfun:true  → additionally asks the model to pick a StepFun preset
- *    voice id from the 32-entry catalog (see formatStepfunCatalogForPrompt). */
+ *  - stepfun:false, fish:false → identical to the historical Xiaomi/no-TTS
+ *    prompt (byte-for-byte, so the Xiaomi path keeps its cache hit rate).
+ *  - stepfun:true → additionally asks the model to pick a StepFun preset
+ *    voice id from the 32-entry catalog (see formatStepfunCatalogForPrompt).
+ *  - fish:true → additionally asks the model to pick a slot id from the
+ *    21-slot Fish roster (see formatFishSlotCatalogForPrompt). */
 export function buildCharacterDesignerSystem(opts: {
   stepfun: boolean;
+  fish?: boolean;
 }): string {
+  if (opts.fish) {
+    return CHARACTER_DESIGNER_SYSTEM_CORE + CHARACTER_DESIGNER_TAIL_FISH;
+  }
   return opts.stepfun
     ? CHARACTER_DESIGNER_SYSTEM_CORE + CHARACTER_DESIGNER_TAIL_STEPFUN
     : CHARACTER_DESIGNER_SYSTEM_CORE + CHARACTER_DESIGNER_TAIL_DEFAULT;

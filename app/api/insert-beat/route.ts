@@ -1,7 +1,7 @@
 import { requestInsertBeat } from "@infiplot/engine";
 import type { InsertBeatRequest } from "@infiplot/types";
 import { NextResponse } from "next/server";
-import { loadEngineConfig } from "@/lib/config";
+import { loadRequestEngineConfig } from "@/lib/config";
 import { requireUser } from "@/lib/supabase/guard";
 
 export const runtime = "nodejs";
@@ -25,8 +25,7 @@ export async function POST(req: Request) {
   }
 
   try {
-    const base = loadEngineConfig();
-    const config = body.clientTts === true ? { ...base, tts: undefined } : base;
+    const config = loadRequestEngineConfig(body.clientTts === true);
     const result = await requestInsertBeat(config, body);
     return NextResponse.json({
       ...result,

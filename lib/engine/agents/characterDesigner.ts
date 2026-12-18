@@ -1,6 +1,8 @@
 import { chat, generateImage } from "@infiplot/ai-client";
 import {
+  isFish,
   isStepfun,
+  isValidFishSlot,
   isValidStepfunVoiceId,
   provisionVoice,
   type ProvisionVoiceOptions,
@@ -44,6 +46,10 @@ type CharacterDesignOutput = {
    *  stepfun:true). Hallucinated / out-of-catalog ids are dropped before
    *  they reach provisioning, falling back to pickStepfunVoiceId. */
   stepfunVoiceId?: string;
+  /** Only present on the Fish path (the system prompt asks for it when
+   *  fish:true). Hallucinated / off-roster slot ids are dropped before they
+   *  reach provisioning, falling back to pickFishSlot. */
+  fishSlot?: string;
 };
 
 // TEMP: per-phase timing for latency diagnosis. Same convention as the
@@ -61,7 +67,7 @@ async function runDesignLLM(
   const raw = await chat(
     config.text,
     [
-      { role: "system", content: buildCharacterDesignerSystem({ stepfun: stepfunEnabled(config) }) },
+      { role: "system", content: buildCharacterDesignerSystem({ stepfun: stepfunEnabled(config), fish: fishEnabled(config) }) },
       {
         role: "user",
         content: buildCharacterDesignerUserMessage(charName, session, intent),
@@ -85,6 +91,12 @@ async function runDesignLLM(
  *  Xiaomi path — keeping the Xiaomi prompt byte-identical to history. */
 function stepfunEnabled(config: EngineConfig): boolean {
   return !!config.tts && isStepfun(config.tts);
+}
+
+/** True when the server's TTS config points at Fish Audio (so the
+ *  CharacterDesigner should also pick a slot id from the 21-slot roster). */
+function fishEnabled(config: EngineConfig): boolean {
+  return !!config.tts && isFish(config.tts);
 }
 
 // Generate the per-character base portrait. The portrait is a "concept
@@ -159,6 +171,9 @@ export type CharacterCard = {
   /** Only set on the StepFun path AND only when the LLM picked a valid catalog
    *  id. Threads through provisionCharacterVoice → stepfunProvision. */
   stepfunVoiceId?: string;
+  /** Only set on the Fish path AND only when the LLM picked a roster slot.
+   *  Threads through provisionCharacterVoice → fishProvision. */
+  fishSlot?: string;
 };
 
 export async function designCharacterCard(
@@ -177,6 +192,21 @@ export async function designCharacterCard(
     ? design.stepfunVoiceId
     : undefined;
 
+  // Same guard for the Fish roster: an off-roster slot would otherwise mint a
+  // voice whose reference_id doesn't exist and every line 4xx's at synth time.
+  const fishSlot = isValidFishSlot(design.fishSlot) ? design.fishSlot : undefined;
+
+  // Diagnostic: record what the LLM actually returned for the Fish roster
+  // (raw pick, whether it was valid, and the description the fallback scorer
+  // would see). Pairs with the `[fish] provision` line to explain a pick.
+  if (fishEnabled(config)) {
+    const rawPick =
+      typeof design.fishSlot === "string" ? design.fishSlot.trim() : "";
+    console.log(
+      `[charDesigner ${charName}] fishSlot llm=${rawPick ? JSON.stringify(rawPick) : "(空)"} valid=${isValidFishSlot(rawPick)} voiceDescription=${JSON.stringify((design.voiceDescription ?? "").slice(0, 100))}`,
+    );
+  }
+
   return {
     name: charName,
     visualDescription: design.visualDescription?.trim() || undefined,
@@ -184,6 +214,7 @@ export async function designCharacterCard(
       design.voiceDescription?.trim() ||
       `请根据角色名「${charName}」推断其性别、年龄与气质，生成最贴合的音色。所属世界观：${session.worldSetting}`,
     stepfunVoiceId,
+    fishSlot,
   };
 }
 

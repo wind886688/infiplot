@@ -1,5 +1,14 @@
 import type { CharacterVoice, TtsConfig, TtsProvider } from "@infiplot/types";
 import {
+  formatFishSlotCatalogForPrompt,
+  fishNarratorVoice,
+  fishProvision,
+  fishSynthesize,
+  isFish,
+  isValidFishSlot,
+  type FishProvisionOptions,
+} from "./fish";
+import {
   formatStepfunCatalogForPrompt,
   isStepfun,
   isValidStepfunVoiceId,
@@ -12,20 +21,29 @@ import { xiaomiProvision, xiaomiSynthesize } from "./xiaomi";
 // Re-export so /api/tts-provider, orchestrator, CharacterDesigner prompt, and
 // the client all share ONE provider-detection rule + ONE catalog rendering +
 // ONE validity check with the synth path.
-export { isStepfun, isValidStepfunVoiceId, formatStepfunCatalogForPrompt };
+export {
+  isStepfun,
+  isValidStepfunVoiceId,
+  formatStepfunCatalogForPrompt,
+  isFish,
+  isValidFishSlot,
+  formatFishSlotCatalogForPrompt,
+  fishNarratorVoice,
+};
 
 /** Map a configured TtsConfig to its provider tag. Single source of truth for
- *  the inference rule (host contains stepfun.com → stepfun, else xiaomi) so
- *  /api/tts-provider and resolveVoice can't drift when a third provider is
- *  added. A PRESENT TtsConfig always maps to a concrete provider — `null`
- *  (no TTS configured) is the caller's responsibility to handle separately. */
+ *  the inference rule (fish.audio → fish, stepfun.com → stepfun, else xiaomi)
+ *  so /api/tts-provider and resolveVoice can't drift when a provider is added.
+ *  A PRESENT TtsConfig always maps to a concrete provider — `null` (no TTS
+ *  configured) is the caller's responsibility to handle separately. */
 export function inferTtsProvider(cfg: TtsConfig): Exclude<TtsProvider, null> {
+  if (isFish(cfg)) return "fish";
   return isStepfun(cfg) ? "stepfun" : "xiaomi";
 }
 
-// `opts.stepfunVoiceId` threads the CharacterDesigner's LLM-selected preset
-// down to stepfunProvision. Xiaomi ignores it. See StepfunProvisionOptions.
-export type ProvisionVoiceOptions = StepfunProvisionOptions;
+// `opts.stepfunVoiceId` / `opts.fishSlot` thread the CharacterDesigner's
+// LLM-selected preset down to the provider's provision. Xiaomi ignores both.
+export type ProvisionVoiceOptions = StepfunProvisionOptions & FishProvisionOptions;
 
 export async function provisionVoice(
   cfg: TtsConfig,
@@ -37,6 +55,7 @@ export async function provisionVoice(
   salt?: string,
   opts?: ProvisionVoiceOptions,
 ): Promise<CharacterVoice> {
+  if (isFish(cfg)) return fishProvision(cfg, description, salt, opts);
   return isStepfun(cfg)
     ? stepfunProvision(cfg, description, salt, opts)
     : xiaomiProvision(cfg, description);
@@ -54,6 +73,9 @@ export async function synthesize(
   delivery?: string,
   signal?: AbortSignal,
 ): Promise<{ audioBase64: string; mimeType: string }> {
+  if (voice.provider === "fish") {
+    return fishSynthesize(cfg, voice, text, delivery, signal);
+  }
   if (voice.provider === "stepfun") {
     return stepfunSynthesize(cfg, voice, text, delivery, signal);
   }

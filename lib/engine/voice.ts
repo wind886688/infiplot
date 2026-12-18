@@ -56,7 +56,16 @@ export async function synthesizeBeat(
       `synth ${beat.id}`,
       ctrl,
     );
-    console.log(`  [voice ${beat.id}] synth=${Date.now() - t}ms`);
+    // Diagnostic: which actual voice this beat was synthesized with.
+    const voiceTag =
+      voice.provider === "fish"
+        ? ` fishSlot=${voice.slot ?? "?"} ref=${voice.referenceId.slice(0, 8)}`
+        : voice.provider === "stepfun"
+          ? ` stepfunVoiceId=${voice.voiceId}`
+          : "";
+    console.log(
+      `  [voice ${beat.id}] synth=${Date.now() - t}ms${voiceTag}`,
+    );
     return { base64: audioBase64, mime: mimeType };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

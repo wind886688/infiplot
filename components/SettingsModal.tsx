@@ -536,6 +536,9 @@ export function SettingsModal({
                   className="text-[12px] leading-relaxed text-clay-500"
                   dangerouslySetInnerHTML={{ __html: t("settings.tts.description") }}
                 />
+                <span className="text-[11px] leading-relaxed text-clay-400">
+                  {t("settings.tts.noServerTtsNote")}
+                </span>
 
                 <div className="flex flex-col gap-2">
                   <span className="text-[10px] smallcaps text-clay-500">

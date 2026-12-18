@@ -243,6 +243,7 @@ export const zhCN = {
       unmute: "取消静音",
       closeNudge: "关闭提示",
       silenceNudge: "效果不满意/经常没声音？填入自己的 API Key 试试",
+      serverTtsMissing: "服务器未配置配音服务，请到设置里填入自己的 API Key",
       back: "返回",
     },
 
@@ -341,6 +342,7 @@ export const zhCN = {
     tts: {
       title: "配音模型",
       description: '填入你自己的 <span class="text-clay-800">小米 MiMo API Key</span>，配音将在浏览器本地合成，Key 只保存在本地、绝不经过服务器。MiMo TTS 目前<span class="text-clay-800">限时免费</span>，申请即可使用。',
+      noServerTtsNote: "没有填自己的 Key 时，配音改用服务器共享音色（服务端已配置），效果一致、无需申请。",
       keyType: "Key 类型",
       payg: "按量付费 Pay-as-you-go",
       paygSub: "sk- 开头",

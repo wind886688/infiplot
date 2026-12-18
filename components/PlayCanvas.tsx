@@ -23,6 +23,8 @@ const MIN_CHAR_MS = 30;
 // If audio metadata never arrives within this window, give up waiting and
 // let the typewriter run at default speed.
 const AUDIO_WAIT_TIMEOUT_MS = 2500;
+// 旁白引子最多等这么久（加载不出来就当没有），避免坏音频卡死文字。
+const PRELUDE_MAX_WAIT_MS = 8000;
 
 // ── Typewriter hook ────────────────────────────────────────────────────
 // Returns the progressively-revealed text, a `done` flag, and a `skip()` that
@@ -168,6 +170,7 @@ function ChoiceButton({
 export function PlayCanvas({
   imageUrl,
   audioSrc,
+  audioPreludeSrc = null,
   muted,
   phase,
   beat,
@@ -191,6 +194,9 @@ export function PlayCanvas({
 }: {
   imageUrl: string | null;
   audioSrc: string | null;
+  // 旁白引子：beat 上同时有「旁白描述」和「角色台词」时，旁白单独配音，
+  // 先播这段，播完再播 audioSrc（台词），打字机跟着台词走。
+  audioPreludeSrc?: string | null;
   muted: boolean;
   phase: Phase;
   beat: Beat | null;
@@ -220,18 +226,36 @@ export function PlayCanvas({
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  // 旁白引子单独一个 <audio>，播完（onEnded）才轮到台词音频。
+  const preludeRef = useRef<HTMLAudioElement>(null);
+  // 引子的元数据到了没有 —— 用来区分「加载失败」和「还在路上」的超时。
+  const preludeLoadedRef = useRef(false);
+  // 台词音频是否已经开始播 —— 用来拦住「引子迟到了」的情况：
+  // 台词都开播了才到的旁白不再插播，否则顺序会乱。
+  const mainStartedRef = useRef(false);
   // C3: TTS late-arrival guard — true when audioSrc arrived after typingDone,
   // meaning the player already finished reading. Prevents "replay" autoplay.
   const audioLateRef = useRef(false);
+  // True only when the player clicked to skip this beat's typewriter (as
+  // opposed to the text finishing on its own). Late audio for a beat the
+  // player skipped is dropped; audio for a beat whose text simply finished
+  // on its own still plays — the first beat of a scene is synthesized in
+  // parallel with typing and can arrive several seconds after the text ends.
+  const skippedByUserRef = useRef(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [freeformOpen, setFreeformOpen] = useState(false);
   const [freeformText, setFreeformText] = useState("");
   const freeformInputRef = useRef<HTMLInputElement>(null);
   const displaySpeaker = (s: string | undefined) =>
     s === "你" && playerName ? playerName : s;
-  const [audioDurationMs, setAudioDurationMs] = useState<number | undefined>(
+  const [mainDurationMs, setMainDurationMs] = useState<number | undefined>(
     undefined,
   );
+  // 引子播完了没有。有引子的 beat：台词打字机要等引子播完才开始，
+  // 所以 targetDurationMs 在引子结束前保持 undefined（useTypewriter 会停住）。
+  const [preludeDone, setPreludeDone] = useState(!audioPreludeSrc);
+  // 没有引子时 = 台词音频时长；有引子时，引子播完才把时长交给打字机。
+  const audioDurationMs = preludeDone ? mainDurationMs : undefined;
 
   const isChoiceBeat = beat?.next.type === "choice";
   const choices: BeatChoice[] = isChoiceBeat
@@ -243,57 +267,96 @@ export function PlayCanvas({
   const { shown: typedBody, done: typingDone, skip: skipTypewriter } =
     useTypewriter(displayBody, beat?.id ?? "", {
       targetDurationMs: audioDurationMs,
-      waitForAudio: Boolean(audioSrc),
+      // 有引子时也算「等音频」：引子还没播完前不该抢先打字。
+      waitForAudio: Boolean(audioSrc) || Boolean(audioPreludeSrc),
     });
 
   // ── Audio source change ──────────────────────────────────────────────
   // Reset duration when audio source changes; if loading takes too long,
   // unblock the typewriter via timeout so text doesn't stall.
   useEffect(() => {
-    setAudioDurationMs(undefined);
-    if (!audioSrc) return;
-    const timer = setTimeout(() => {
-      setAudioDurationMs((prev) => prev ?? 0);
-    }, AUDIO_WAIT_TIMEOUT_MS);
-    return () => clearTimeout(timer);
-  }, [audioSrc]);
+    setMainDurationMs(undefined);
+    setPreludeDone(!audioPreludeSrc);
+    mainStartedRef.current = false;
+    preludeLoadedRef.current = false;
+    if (!audioSrc && !audioPreludeSrc) return;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    if (audioSrc) {
+      // 台词音频迟迟不来：不再等，按默认速度出字（沿用原来「超时就放行」的策略）。
+      timers.push(
+        setTimeout(() => {
+          setMainDurationMs((prev) => prev ?? 0);
+          // 没有引子时这个超时也负责放行打字机；有引子时以引子结束为准。
+          if (!audioPreludeSrc) setPreludeDone(true);
+        }, AUDIO_WAIT_TIMEOUT_MS),
+      );
+    }
+    if (audioPreludeSrc) {
+      // 引子本身加载不出来（坏 blob / 网络）时别一直等。
+      timers.push(
+        setTimeout(() => {
+          if (!preludeLoadedRef.current) setPreludeDone(true);
+        }, PRELUDE_MAX_WAIT_MS),
+      );
+    }
+    return () => {
+      for (const t of timers) clearTimeout(t);
+    };
+  }, [audioSrc, audioPreludeSrc]);
 
   // ── C3: TTS late-arrival guard ────────────────────────────────────────
   // Reset the "late" flag whenever the beat changes — a fresh beat starts
   // eligible for autoplay (cache-hit or in-typing arrival both play normally).
   useEffect(() => {
     audioLateRef.current = false;
+    skippedByUserRef.current = false;
   }, [beat?.id]);
 
-  // When audioSrc becomes available, decide if it's "late": if the typewriter
-  // already finished (typingDone) for this beat, the player has read the line,
-  // so the audio arrived too late — mark it so the autoplay effects skip it.
-  // If it arrives while still typing (or pre-loaded before typing finished),
-  // it's not late and plays in sync.
+  // When audioSrc becomes available after the typewriter already finished:
+  //  - player clicked to skip the typing → late, drop the audio (no replay);
+  //  - text finished on its own → still play it. Pin the finished text with
+  //    skip() so the late metadata (which sets mainDurationMs) cannot make
+  //    the typewriter start over from the first character.
   useEffect(() => {
-    if (audioSrc && typingDone) {
+    if (!audioSrc || !typingDone) return;
+    if (skippedByUserRef.current) {
       audioLateRef.current = true;
+    } else {
+      skipTypewriter();
     }
-  }, [audioSrc, typingDone]);
+  }, [audioSrc, typingDone, skipTypewriter]);
 
   // ── Mute toggle ───────────────────────────────────────────────────────
   useEffect(() => {
     const el = audioRef.current;
+    const pre = preludeRef.current;
+    if (pre) pre.muted = muted;
     if (!el) return;
     el.muted = muted;
-    if (!muted && audioSrc && el.paused && !audioLateRef.current) {
+    if (muted) return;
+    // 取消静音：引子还没播完就接着播引子，否则续播台词。
+    if (!preludeDone && pre && pre.paused && !audioLateRef.current) {
+      pre.play().catch(() => {
+        // autoplay blocked — silent until next interaction
+      });
+      return;
+    }
+    if (audioSrc && el.paused && !audioLateRef.current) {
       el.play().catch(() => {
         // autoplay blocked — silent until next interaction
       });
     }
-  }, [muted, audioSrc]);
+  }, [muted, audioSrc, audioPreludeSrc, preludeDone]);
 
   function handleAudioMetadata() {
     const el = audioRef.current;
     if (!el) return;
     const ms = Number.isFinite(el.duration) ? el.duration * 1000 : 0;
-    setAudioDurationMs(ms > 0 ? ms : 0);
+    setMainDurationMs(ms > 0 ? ms : 0);
+    // 有引子时先把它播完（onEnded 里再放行台词）。
+    if (!preludeDone) return;
     if (!muted && !audioLateRef.current) {
+      mainStartedRef.current = true;
       el.play().catch(() => {
         // autoplay blocked
       });
@@ -302,12 +365,60 @@ export function PlayCanvas({
 
   function handleAudioError() {
     // Treat as zero duration so the typewriter runs at default speed.
-    setAudioDurationMs(0);
+    setMainDurationMs(0);
+  }
+
+  // ── 旁白引子 ──────────────────────────────────────────────────────────
+  function handlePreludeMetadata() {
+    const pre = preludeRef.current;
+    if (!pre) return;
+    // 台词已经开播了才到的引子：不插播，直接放行台词，避免顺序颠倒。
+    if (mainStartedRef.current || audioLateRef.current) {
+      setPreludeDone(true);
+      return;
+    }
+    if (!muted) {
+      pre.play().catch(() => {
+        // autoplay blocked — 下一击继续
+      });
+    }
+  }
+
+  function handlePreludeEnded() {
+    setPreludeDone(true);
+  }
+
+  function handlePreludeError() {
+    // 引子坏了就当它不存在，不要卡住文字。
+    setPreludeDone(true);
+  }
+
+  // 引子播完 → 放行台词音频 + 打字机。
+  useEffect(() => {
+    if (!preludeDone) return;
+    const el = audioRef.current;
+    if (!el || !audioSrc) return;
+    if (muted || audioLateRef.current) return;
+    if (el.paused && el.readyState >= 1) {
+      mainStartedRef.current = true;
+      el.play().catch(() => {
+        // autoplay blocked
+      });
+    }
+  }, [preludeDone, audioSrc, muted]);
+
+  // 玩家点击「跳过这一句」时，引子也一起掐掉，别让旁白继续念。
+  function skipPrelude() {
+    const pre = preludeRef.current;
+    if (pre && !pre.paused) pre.pause();
+    setPreludeDone(true);
   }
 
   function handleImageClick(e: React.MouseEvent<HTMLImageElement>) {
     if (phase !== "ready" || !beat) return;
     if (!typingDone) {
+      skippedByUserRef.current = true;
+      skipPrelude();
       skipTypewriter();
       return;
     }
@@ -344,6 +455,8 @@ export function PlayCanvas({
   function handleCardClick() {
     if (phase !== "ready" || !beat) return;
     if (!typingDone) {
+      skippedByUserRef.current = true;
+      skipPrelude();
       skipTypewriter();
       return;
     }
@@ -395,6 +508,19 @@ export function PlayCanvas({
       className={`flex flex-col items-center ${fullViewport ? "w-full h-full justify-center" : "w-full"}`}
     >
       {/* Hidden audio element — voice playback for the current beat */}
+      {audioPreludeSrc && (
+        <audio
+          key={`pre-${audioPreludeSrc.slice(-48)}`}
+          ref={preludeRef}
+          src={audioPreludeSrc}
+          preload="auto"
+          muted={muted}
+          onLoadedMetadata={handlePreludeMetadata}
+          onEnded={handlePreludeEnded}
+          onError={handlePreludeError}
+          className="hidden"
+        />
+      )}
       {audioSrc && (
         <audio
           key={audioSrc.slice(-48)}

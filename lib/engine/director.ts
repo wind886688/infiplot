@@ -390,6 +390,7 @@ export async function directScene(
   const voicePromises = cards.map((card) =>
     provisionCharacterVoice(config, card.voiceDescription, card.name, {
       stepfunVoiceId: card.stepfunVoiceId,
+      fishSlot: card.fishSlot,
     }).then(
       (voice): Character => {
         const result: Character = {
@@ -397,6 +398,7 @@ export async function directScene(
           voiceDescription: card.voiceDescription,
           voice,
           stepfunVoiceId: card.stepfunVoiceId,
+          fishSlot: card.fishSlot,
         };
         if (voice) emit?.({ type: "voice", name: card.name, voice });
         return result;
@@ -531,6 +533,57 @@ export async function directScene(
   const entryBeatId = beats.some((b) => b.id === plan.entryBeatId)
     ? plan.entryBeatId
     : beats[0]!.id;
+
+  // Player-name slips: the Writer prompt tells NPCs to call the player by
+  // session.playerName, and models sometimes use that name as the speaker for
+  // the player's own lines. Collapse it back to "你" so the player is never
+  // designed, pictured or voiced as an NPC.
+  const playerAlias = session.playerName?.trim();
+  if (playerAlias) {
+    beats = beats.map((b) => {
+      const rest = b.activeCharacters?.filter((c) => c.name !== playerAlias);
+      const speakerHit = b.speaker === playerAlias;
+      if (!speakerHit && rest?.length === b.activeCharacters?.length) return b;
+      return {
+        ...b,
+        speaker: speakerHit ? "你" : b.speaker,
+        activeCharacters: rest && rest.length > 0 ? rest : undefined,
+      };
+    });
+  }
+
+  // Shortened-name slips: models also use a familiar short form ("圆圆") for
+  // a designed character ("陈圆圆"). When a speaker is a unique prefix/suffix
+  // of exactly one known character, rewrite it to the canonical name so the
+  // voice/portrait already designed for that character is used instead of a
+  // second orphan voice scored from a template description.
+  const canonicalNames = new Map<string, string>();
+  for (const speaker of new Set(beats.map((b) => b.speaker))) {
+    if (
+      !speaker ||
+      speaker.length < 2 ||
+      isPovName(speaker) ||
+      characters.some((c) => c.name === speaker)
+    ) {
+      continue;
+    }
+    const matches = characters.filter(
+      (c) =>
+        c.name.length > speaker.length &&
+        (c.name.endsWith(speaker) || c.name.startsWith(speaker)),
+    );
+    if (matches.length === 1) canonicalNames.set(speaker, matches[0]!.name);
+  }
+  if (canonicalNames.size > 0) {
+    beats = beats.map((b) => {
+      const canonical = b.speaker ? canonicalNames.get(b.speaker) : undefined;
+      if (!canonical) return b;
+      const rest = b.activeCharacters?.map((c) =>
+        c.name === b.speaker ? { ...c, name: canonical } : c,
+      );
+      return { ...b, speaker: canonical, activeCharacters: rest };
+    });
+  }
 
   // Orphan-speaker voices (defensive net — should be rare).
   const orphanSpeakers = [

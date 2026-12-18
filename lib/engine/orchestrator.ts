@@ -19,7 +19,14 @@ import type {
 } from "@infiplot/types";
 import { coerceOrientation } from "@infiplot/types";
 import { chat } from "@infiplot/ai-client";
-import { isStepfun, isValidStepfunVoiceId, provisionVoice } from "@infiplot/tts-client";
+import {
+  fishNarratorVoice,
+  isFish,
+  isValidFishSlot,
+  isStepfun,
+  isValidStepfunVoiceId,
+  provisionVoice,
+} from "@infiplot/tts-client";
 import { selectStyle } from "./agents/styleSelector";
 import { directInsertBeat, directScene } from "./director";
 import { STYLE_MAP } from "@/lib/options";
@@ -252,31 +259,48 @@ async function resolveVoice(
   config: EngineConfig,
   req: BeatAudioRequest,
 ): Promise<CharacterVoice | undefined> {
-  const serverStepfun = !!config.tts && isStepfun(config.tts);
+  const cfg = config.tts;
+  if (!cfg) return undefined;
+  const serverProvider = isFish(cfg) ? "fish" : isStepfun(cfg) ? "stepfun" : "xiaomi";
   const voiceProvider = req.voice?.provider;
-  const voiceMatchesServer =
-    (voiceProvider === "stepfun" && serverStepfun) ||
-    (voiceProvider === "xiaomi" && !serverStepfun);
 
-  // Fast path: the client sent a matching voice. (Also covers the legacy
-  // xiaomi card + xiaomi server case where the 220KB was unavoidable anyway.)
-  if (req.voice && voiceMatchesServer) {
+  // 旁白 short-circuits every voice field: one fixed narrator timbre per
+  // provider. StepFun/Xiaomi have no dedicated narrator, so they fall through
+  // to their normal provision path with a narrator description.
+  if (req.narrator) {
+    if (serverProvider === "fish") return fishNarratorVoice(cfg);
+    return provisionVoice(cfg, "旁白，中性口吻，语速平稳，叙述感", "narrator");
+  }
+
+  // Fast path: the client sent a voice that matches the server's provider.
+  // (Also covers the legacy xiaomi card + xiaomi server case where the 220KB
+  // reference audio was unavoidable anyway.)
+  if (req.voice && voiceProvider === serverProvider) {
     return req.voice;
   }
 
   // Mismatch (or voice omitted). Re-provision against the server's provider.
-  if (!config.tts) return undefined;
+  if (serverProvider === "fish") {
+    // Prefer the LLM-picked slot (zero-cost, no network), then the keyword
+    // scorer over the description. Fish provision is a pure function.
+    if (isValidFishSlot(req.fishSlot) || req.voiceDescription) {
+      return provisionVoice(cfg, req.voiceDescription ?? "", req.characterName, {
+        fishSlot: req.fishSlot,
+      });
+    }
+    return undefined;
+  }
 
   // StepFun server: prefer an LLM-picked / prebaked id (zero-cost), else
   // fall back to the keyword scorer over the voiceDescription.
-  if (serverStepfun) {
+  if (serverProvider === "stepfun") {
     if (isValidStepfunVoiceId(req.stepfunVoiceId)) {
-      return provisionVoice(config.tts, req.voiceDescription ?? "", req.characterName, {
+      return provisionVoice(cfg, req.voiceDescription ?? "", req.characterName, {
         stepfunVoiceId: req.stepfunVoiceId,
       });
     }
     if (req.voiceDescription) {
-      return provisionVoice(config.tts, req.voiceDescription, req.characterName);
+      return provisionVoice(cfg, req.voiceDescription, req.characterName);
     }
     return undefined;
   }
@@ -294,7 +318,11 @@ async function resolveVoice(
   // ever bites in practice, wrap resolve+synth in one withTimeout in voice.ts
   // (requires threading an AbortSignal through provisionVoice → xiaomiProvision).
   if (req.voiceDescription) {
-    return provisionVoice(config.tts, req.voiceDescription, req.characterName);
+    return provisionVoice(
+      cfg,
+      req.voiceDescription,
+      req.characterName,
+    );
   }
   return undefined;
 }
@@ -303,9 +331,10 @@ export async function requestBeatAudio(
   config: EngineConfig,
   req: BeatAudioRequest,
 ): Promise<BeatAudioResponse> {
-  if (!config.tts) return { audio: null };
+  const cfg = config.tts;
+  if (!cfg) return { audio: null };
   const voice = await resolveVoice(config, req);
   if (!voice) return { audio: null };
-  const audio = await synthesizeBeat(config.tts, voice, req.beat);
+  const audio = await synthesizeBeat(cfg, voice, req.beat);
   return { audio };
 }

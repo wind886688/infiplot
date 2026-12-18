@@ -40,12 +40,14 @@ export function isStepfun(cfg: TtsConfig): boolean {
   return /(^|[./])stepfun\.com\b/i.test(cfg.baseUrl);
 }
 
+// API routes run on Node.js, where the browser-only FileReader does not exist.
+// btoa + chunked String.fromCharCode works in both Node 22 and browsers.
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
   let binary = "";
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]!);
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
 }

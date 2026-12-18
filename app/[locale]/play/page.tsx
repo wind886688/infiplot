@@ -625,6 +625,12 @@ function PlayInner() {
   const [currentBeatId, setCurrentBeatId] = useState<string | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [beatAudioMap, setBeatAudioMap] = useState<Record<string, string>>({});
+  // 旁白引子音频：带说话人的 beat 如果同时有 narration（编剧常用它写玩家的
+  // 动作），这段旁白用固定旁白音色单独合成，先播它再播角色台词。
+  // key = beat.id，值与 beatAudioMap 同形（object URL）。
+  const [beatNarrationAudioMap, setBeatNarrationAudioMap] = useState<
+    Record<string, string>
+  >({});
   // Lazy-initialize 优先级：本局选择(homepage 的「语音配音」存到 sessionStorage:infiplot:custom)
   // > 上次会话的粘性偏好(localStorage:infiplot:muted) > 默认非静音。
   // 这样首页选了「关闭」开始游戏，进来就是静音；选「开启」就不是静音；进入 play 页后用户自己
@@ -863,6 +869,9 @@ function PlayInner() {
   );
 
   const audioSrc = (currentBeat ? beatAudioMap[currentBeat.id] : undefined) ?? null;
+  // beat 上的旁白（玩家动作/环境描写）如果单独配了音，它先播、台词后播。
+  const audioPreludeSrc =
+    (currentBeat ? beatNarrationAudioMap[currentBeat.id] : undefined) ?? null;
 
   useEffect(() => {
     sessionRef.current = session;
@@ -1071,14 +1080,93 @@ function PlayInner() {
   // Sends only the speaker's voice + the line to speak — NOT the whole
   // session — so the per-beat payload stays small even with many characters
   // (each voice.referenceAudioBase64 is ~160KB).
+  // 旁白合成：走 /api/beat-audio 的 narrator 模式，服务端用固定的旁白音色
+  // （Fish 的 narrator 槽位；StepFun/Xiaomi 由服务端各自动作，不影响角色声线）。
+  //   slot="primary" → 纯旁白 beat 的主音频，写进 beatAudioMap（照常播放）；
+  //   slot="prelude" → 有说话人的 beat 上的旁白，写进 beatNarrationAudioMap，
+  //                    PlayCanvas 会先播这一段、再播角色台词。
+  // 服务端没配 TTS 时返回 204，这里静默降级（和角色台词的表现一致）。
+  const fetchNarrationAudio = useCallback(
+    async (
+      beatId: string,
+      narration: string,
+      slot: "primary" | "prelude",
+    ): Promise<void> => {
+      const text = narration.trim();
+      if (!text || mutedRef.current) return;
+      const key = `${beatId}:narration`;
+      if (beatAudioAbortRef.current.has(key)) return;
+      const abort = new AbortController();
+      beatAudioAbortRef.current.set(key, abort);
+      try {
+        const res = await fetch("/api/beat-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            beat: { id: key, line: text },
+            narrator: true,
+          }),
+          signal: abort.signal,
+        });
+        if (res.status === 204 || !res.ok) {
+          setSilenceStrikes((n) => Math.min(n + 1, 99));
+          return;
+        }
+        const blob = await res.blob();
+        if (blob.size === 0) {
+          setSilenceStrikes((n) => Math.min(n + 1, 99));
+          return;
+        }
+        if (abort.signal.aborted) return;
+        setSilenceStrikes(0);
+        const url = URL.createObjectURL(blob);
+        if (slot === "primary") {
+          setBeatAudioMap((m) => (m[beatId] === url ? m : { ...m, [beatId]: url }));
+        } else {
+          setBeatNarrationAudioMap((m) =>
+            m[beatId] === url ? m : { ...m, [beatId]: url },
+          );
+        }
+      } catch {
+        if (!abort.signal.aborted) {
+          setSilenceStrikes((n) => Math.min(n + 1, 99));
+        }
+      } finally {
+        if (beatAudioAbortRef.current.get(key) === abort) {
+          beatAudioAbortRef.current.delete(key);
+        }
+      }
+    },
+    [],
+  );
+
   const fetchBeatAudio = useCallback(
     async (
       sess: Session,
-      beat: { id: string; speaker?: string; line?: string; lineDelivery?: string },
+      beat: {
+        id: string;
+        speaker?: string;
+        line?: string;
+        lineDelivery?: string;
+        narration?: string;
+      },
     ): Promise<void> => {
       if (mutedRef.current) return; // 静音 → 不合成 TTS（避免无谓的调用与花费）。
       // 「首页选关闭」也走这条路：bootstrap 时 muted 已被初始化为 true。
-      if (!beat.speaker || !beat.line) return;
+      if (!beat.speaker || !beat.line) {
+        // 纯旁白 beat（没有说话人）：整段用旁白音色读，音频挂在这个 beat 上，
+        // 由 PlayCanvas 按原有节奏直接播放。
+        if (beat.narration) {
+          await fetchNarrationAudio(beat.id, beat.narration, "primary");
+        }
+        return;
+      }
+
+      // 带说话人的 beat 若同时带 narration（编剧常用它描述玩家的动作），
+      // 这段旁白用旁白音色单独合成，作为「引子」先播，再播角色台词。
+      if (beat.narration) {
+        void fetchNarrationAudio(beat.id, beat.narration, "prelude");
+      }
 
       // Reuse pre-baked audio from a `.infiplot` import before any synth —
       // free, instant, and identical to what the original player heard.
@@ -1109,6 +1197,12 @@ function PlayInner() {
         if (!speaker.voice && !speaker.voiceDescription) return;
       } else if (serverProvider === "stepfun") {
         if (!speaker.stepfunVoiceId && !speaker.voiceDescription) return;
+      } else if (serverProvider === "fish") {
+        // Fish: 已冻结的 fish 声线，或者「槽位/描述」让服务端去 provision。
+        // Fish 的 voice 只有 reference_id 几个字节，不需要像小米那样做瘦身。
+        const bakedFish =
+          speaker.voice?.provider === "fish" ? speaker.voice : undefined;
+        if (!bakedFish && !speaker.fishSlot && !speaker.voiceDescription) return;
       } else {
         if (!speaker.voice && !speaker.stepfunVoiceId && !speaker.voiceDescription) return;
       }
@@ -1118,40 +1212,38 @@ function PlayInner() {
       beatAudioAbortRef.current.set(beat.id, abort);
       try {
         let audioUrl: string | null = null;
-        if (byo) {
-          // Client-direct: provision (once per speaker, cached) + synth against
-          // Xiaomi with the user's own key — the key never touches our server.
-          const voice = await resolveByoVoice(
-            provisionedVoicesRef.current,
-            byo,
-            speaker,
-          );
-          if (!voice || abort.signal.aborted) return;
-          const out = await synthesize(
-            byo,
-            voice,
-            beat.line,
-            beat.lineDelivery,
-            abort.signal,
-          );
-          audioUrl = `data:${out.mimeType};base64,${out.audioBase64}`;
-        } else {
-          // Server-side synth: shape the body by the probed provider so we don't
-          // waste Fast Origin Transfer bandwidth on the ~220KB Xiaomi reference
-          // audio when the server actually runs StepFun.
+        // Server-side synth path — shared by the no-BYO case and the BYO
+        // fallback. Returns the audio URL, or null when the server had nothing
+        // to say (204 / error / empty body); those misses bump the strike
+        // counter that drives the silence nudge.
+        const runServerSynth = async (): Promise<string | null> => {
+          // Shape the body by the probed provider so we don't waste Fast
+          // Origin Transfer bandwidth on the ~220KB Xiaomi reference audio
+          // when the server actually runs StepFun.
           //   - stepfun → stepfunVoiceId + voiceDescription + characterName
           //     (all lightweight; the server synths directly with the id).
-          //   - xiaomi / unknown → voice (the ~220KB reference audio the server
-          //     needs to clone), PLUS the lightweight fallback fields so the
-          //     server can still normalize on a provider mismatch (e.g. a prebaked
-          //     card holding a Xiaomi voice while the server runs StepFun).
+          //   - xiaomi / unknown → voice (the ~220KB reference audio the
+          //     server needs to clone), PLUS the lightweight fallback fields
+          //     so the server can still normalize on a provider mismatch.
           const isStepfunServer = serverProvider === "stepfun";
+          const isFishServer = serverProvider === "fish";
           const res = await fetch("/api/beat-audio", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               beat: { id: beat.id, line: beat.line, lineDelivery: beat.lineDelivery },
-              ...(isStepfunServer
+              ...(isFishServer
+                ? {
+                    // Fish：voice 只有 reference_id + model（几十字节），直接带上
+                    // 走服务端快路径；再附槽位/描述，让服务端在 provider 不匹配时
+                    // 重新 provision。
+                    voice:
+                      speaker.voice?.provider === "fish" ? speaker.voice : undefined,
+                    fishSlot: speaker.fishSlot,
+                    voiceDescription: speaker.voiceDescription,
+                    characterName: speaker.name,
+                  }
+                : isStepfunServer
                 ? {
                     stepfunVoiceId: speaker.stepfunVoiceId,
                     voiceDescription: speaker.voiceDescription,
@@ -1170,11 +1262,11 @@ function PlayInner() {
           });
           if (res.status === 204) {
             setSilenceStrikes((n) => Math.min(n + 1, 99));
-            return;
+            return null;
           }
           if (!res.ok) {
             setSilenceStrikes((n) => Math.min(n + 1, 99));
-            return;
+            return null;
           }
           const blob = await res.blob();
           // Defensive: a 200 with an empty body (proxy/CDN truncation,
@@ -1183,10 +1275,40 @@ function PlayInner() {
           // still surfaces when the shared key is being rate-limited.
           if (blob.size === 0) {
             setSilenceStrikes((n) => Math.min(n + 1, 99));
-            return;
+            return null;
           }
-          audioUrl = URL.createObjectURL(blob);
           setSilenceStrikes(0);
+          return URL.createObjectURL(blob);
+        };
+        if (byo) {
+          // Client-direct: provision (once per speaker, cached) + synth against
+          // Xiaomi with the user's own key — the key never touches our server.
+          // On any failure (bad/expired key, quota, network) fall back to the
+          // server path so audio still plays when the server has its own TTS
+          // config; a stale BYO key then degrades to the server voice instead
+          // of killing the sound entirely.
+          try {
+            const voice = await resolveByoVoice(
+              provisionedVoicesRef.current,
+              byo,
+              speaker,
+            );
+            if (!voice || abort.signal.aborted) return;
+            const out = await synthesize(
+              byo,
+              voice,
+              beat.line,
+              beat.lineDelivery,
+              abort.signal,
+            );
+            audioUrl = `data:${out.mimeType};base64,${out.audioBase64}`;
+          } catch {
+            if (!abort.signal.aborted) {
+              audioUrl = await runServerSynth();
+            }
+          }
+        } else {
+          audioUrl = await runServerSynth();
         }
         // Skip the state write if we've been aborted between the await and
         // here — beat ids are scene-local, so a late arrival from a prior
@@ -1237,21 +1359,35 @@ function PlayInner() {
     const sess = sessionRef.current;
     if (!scene || !sess) return;
     for (const b of scene.beats) {
-      if (b.speaker && b.line) void fetchBeatAudio(sess, b);
+      // 角色台词 + 纯旁白都要配音；两者兼有的 beat 由 fetchBeatAudio 内部
+      // 拆成「旁白引子 + 台词」两条请求。
+      if ((b.speaker && b.line) || b.narration) void fetchBeatAudio(sess, b);
     }
   }, [fetchBeatAudio]);
 
-  // (Re)synthesize each time the scene changes. Cancel any in-flight requests
-  // from the prior scene first — beat ids are scene-local ("b1" repeats across
-  // scenes) so a late arrival would land under the wrong beat otherwise.
-  useEffect(() => {
-    cancelBeatAudioFetches();
+  // 清空两套音频缓存（台词/旁白）并释放 blob URL —— 换场景、静音、切 BYO
+  // 都要做这件事，抽一个函数避免第二套缓存漏清理。
+  const clearBeatAudioMaps = useCallback(() => {
     setBeatAudioMap((prev) => {
       for (const url of Object.values(prev)) {
         if (url.startsWith("blob:")) URL.revokeObjectURL(url);
       }
       return {};
     });
+    setBeatNarrationAudioMap((prev) => {
+      for (const url of Object.values(prev)) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      }
+      return {};
+    });
+  }, []);
+
+  // (Re)synthesize each time the scene changes. Cancel any in-flight requests
+  // from the prior scene first — beat ids are scene-local ("b1" repeats across
+  // scenes) so a late arrival would land under the wrong beat otherwise.
+  useEffect(() => {
+    cancelBeatAudioFetches();
+    clearBeatAudioMaps();
     prefetchSceneAudio();
   }, [currentScene?.id, prefetchSceneAudio]);
 
@@ -1286,12 +1422,7 @@ function PlayInner() {
     if (prev === muted) return;
     cancelBeatAudioFetches();
     if (muted) return;
-    setBeatAudioMap((prev) => {
-      for (const url of Object.values(prev)) {
-        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-      }
-      return {};
-    });
+    clearBeatAudioMaps();
     prefetchSceneAudio();
   }, [muted, prefetchSceneAudio]);
 
@@ -1309,12 +1440,7 @@ function PlayInner() {
         // re-synth the current scene with the user's own key.
         setSilenceStrikes(0);
         cancelBeatAudioFetches();
-        setBeatAudioMap((prev) => {
-          for (const url of Object.values(prev)) {
-            if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-          }
-          return {};
-        });
+        clearBeatAudioMaps();
         prefetchSceneAudio();
       }
     },
@@ -1620,6 +1746,12 @@ function PlayInner() {
         void togglePresentation();
       } else if (e.key === "Escape" && presentation) {
         setPresentation(false);
+      } else if (e.key === "ArrowRight" || e.key === " " || e.key === "Enter") {
+        e.preventDefault();
+        onAdvance();
+      } else if (e.key === "ArrowLeft" || e.key === "Backspace") {
+        e.preventDefault();
+        onRetreat();
       }
     }
     function onFullscreenChange() {
@@ -1632,6 +1764,70 @@ function PlayInner() {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
   }, [togglePresentation, presentation]);
+
+  // ── Gamepad: 手柄翻页 ─────────────────────────────────────────────────
+  // 每帧轮询 navigator.getGamepads()：浏览器只在页面获得焦点后分发手柄状态，
+  // 首次按键前状态可能是 null，这是浏览器安全限制，无法绕过。
+  // 前进：A 或十字键右；回退：B 或十字键左。长按 0.4s 后每 0.15s 重复一次。
+  // 键位说明：标准手柄 A=确认（右下方圆键）、B=取消（右下方方键）；
+  // 十字键右/左分别走右/左方向。首次按键后浏览器才开始分发手柄状态，
+  // 页面须保持焦点（别切到别的小窗），否则手柄不响应。
+  useEffect(() => {
+    let raf = 0;
+    let lastAdvance = 0;
+    let lastRetreat = 0;
+    let advanceHeld = false;
+    let retreatHeld = false;
+    const repeatDelay = 400; // 长按多久开始连发
+    const repeatInterval = 150; // 连发间隔
+    let advanceDownAt = 0;
+    let retreatDownAt = 0;
+
+    function poll() {
+      if (phaseRef.current !== "ready") {
+        raf = requestAnimationFrame(poll);
+        return;
+      }
+      const pads = navigator.getGamepads?.() ?? [];
+      let advance = false;
+      let retreat = false;
+      for (const pad of pads) {
+        if (!pad) continue;
+        const axes = pad.axes ?? [];
+        const buttons = pad.buttons ?? [];
+        const a = buttons[0]?.pressed ?? false; // A
+        const b = buttons[1]?.pressed ?? false; // B
+        const right = axes[0]! > 0.75; // 十字键右
+        const left = axes[0]! < -0.75; // 十字键左
+        advance ||= a || right;
+        retreat ||= b || left;
+      }
+      const now = performance.now();
+      if (advance !== advanceHeld) {
+        advanceHeld = advance;
+        if (advance) advanceDownAt = now;
+      }
+      if (retreat !== retreatHeld) {
+        retreatHeld = retreat;
+        if (retreat) retreatDownAt = now;
+      }
+      if (advance && now - advanceDownAt > repeatDelay) {
+        if (now - lastAdvance >= repeatInterval) {
+          lastAdvance = now;
+          onAdvanceRef.current?.();
+        }
+      }
+      if (retreat && now - retreatDownAt > repeatDelay) {
+        if (now - lastRetreat >= repeatInterval) {
+          lastRetreat = now;
+          onRetreatRef.current?.();
+        }
+      }
+      raf = requestAnimationFrame(poll);
+    }
+    raf = requestAnimationFrame(poll);
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
   // Lock the visible orientation BEFORE the first paint, so portrait phones
   // never flash the landscape loading chrome. The state inits to "landscape"
@@ -2063,6 +2259,31 @@ function PlayInner() {
     if (!beat || beat.next.type !== "continue") return;
     setCurrentBeatId(beat.next.nextBeatId);
   }
+
+  // 手柄回退一步：回到 visitedBeatsRef 的倒数第二个（当前这句是最后一个）。
+  // 头像/立绘不回退，只回退文字剧情；回退后同屏音频自动重新合成。
+  function onRetreat() {
+    if (phase !== "ready") return;
+    const visited = visitedBeatsRef.current;
+    if (visited.length < 2) return;
+    // 当前句不在末尾（说明已回退过）不重复处理。
+    if (visited.at(-1) !== currentBeatId) {
+      // 回退到倒数第二个；如果当前句就是末尾，则回到倒数第二个。
+      const target = visited.at(-2);
+      if (target && target !== currentBeatId) setCurrentBeatId(target);
+      return;
+    }
+    const target = visited.at(-2);
+    if (target) setCurrentBeatId(target);
+  }
+
+  // 稳定回调引用，供 gamepad effect（deps []）读取最新实现而不重建 rAF 循环。
+  const onAdvanceRef = useRef(onAdvance);
+  const onRetreatRef = useRef(onRetreat);
+  useEffect(() => {
+    onAdvanceRef.current = onAdvance;
+    onRetreatRef.current = onRetreat;
+  });
 
   async function performSceneTransition(
     source: PrefetchEntry | Promise<SceneResponse>,
@@ -2501,12 +2722,15 @@ function PlayInner() {
         setCurrentBeatId(newBeatIds[0]!);
 
         for (const nb of newBeats) {
-          if (nb.speaker && nb.line) {
+          // 插入的旁白 beat 也要配音；带说话人的 beat 若同时带旁白，
+          // fetchBeatAudio 会自己拆成「引子 + 台词」两条。
+          if ((nb.speaker && nb.line) || nb.narration) {
             void fetchBeatAudio(nextSession, {
               id: nb.id,
               speaker: nb.speaker,
               line: nb.line,
               lineDelivery: nb.lineDelivery,
+              narration: nb.narration,
             });
           }
         }
@@ -2671,6 +2895,7 @@ function PlayInner() {
         <PlayCanvas
           imageUrl={imageUrl}
           audioSrc={audioSrc}
+          audioPreludeSrc={audioPreludeSrc}
           muted={muted}
           phase={phase}
           beat={currentBeat}
@@ -2747,6 +2972,14 @@ function PlayInner() {
   const sceneCount = session?.history.length ?? 0;
   const beatCount = visitedBeatsRef.current.length;
 
+  // Server-side TTS probe result (probed once at mount). When the server has
+  // no TTS configured, non-BYO players get no audio at all — surface a hint
+  // pointing at the settings modal instead of the rate-limit nudge (which
+  // would suggest adding a key the server still can't use).
+  const serverTtsMissing = serverTtsProvider === null;
+  const showServerTtsHint =
+    phase === "ready" && !muted && !byoTtsConfig && serverTtsMissing;
+
   // Surface the BYO-key nudge only to an unmuted, non-BYO player whose last few
   // beats came back silent (shared key rate-limited) — the exact pain BYO fixes.
   // Dismissible for the session.
@@ -2755,6 +2988,7 @@ function PlayInner() {
     !muted &&
     !byoTtsConfig &&
     !nudgeDismissed &&
+    serverTtsProvider !== null &&
     silenceStrikes >= SILENCE_NUDGE_THRESHOLD;
 
   return (
@@ -2796,6 +3030,7 @@ function PlayInner() {
         <PlayCanvas
           imageUrl={imageUrl}
           audioSrc={audioSrc}
+          audioPreludeSrc={audioPreludeSrc}
           muted={muted}
           phase={phase}
           beat={currentBeat}
@@ -2873,6 +3108,23 @@ function PlayInner() {
                   enter their own API Key for a more stable experience.
                   Clicking opens the settings modal in place; the × dismisses
                   it for the session. */}
+              {/* Server-TTS hint — the server has no TTS configured, so a
+                  non-BYO player would hear nothing. Nudges toward settings
+                  (or adding their own key). */}
+              {showServerTtsHint && (
+                <span className="flex items-center gap-1 animate-fade-in">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-ember-500/40 bg-ember-500/10 px-2.5 py-1 text-[10px] text-ember-500 hover:bg-ember-500/20 transition-colors"
+                    title={t("play.tooltips.serverTtsMissing")}
+                  >
+                    <i className="fa-solid fa-volume-xmark text-[9px]" />
+                    {t("play.tooltips.serverTtsMissing")}
+                  </button>
+                </span>
+              )}
+
               {showSilenceNudge && (
                 <span className="flex items-center gap-1 animate-fade-in">
                   <button

@@ -55,8 +55,9 @@ export type GenerateImageOptions = {
   /**
    * Output aspect, locked per session. "portrait" → 9:16 vertical for mobile;
    * default/"landscape" → 16:9 widescreen. Mapped to each provider's nearest
-   * supported size: Runware 1024×1792, OpenAI-compatible REST 1024x1792,
-   * native gpt-image 1024x1536.
+   * supported size: Runware 1024×1792, OpenAI-compatible REST defaults to
+   * 1024x1792 (per-host dialects override: Moark 720x1280/1280x720, x.ai
+   * aspect_ratio, Zhipu 864x1152), native gpt-image 1024x1536.
    */
   orientation?: Orientation;
   /**
@@ -74,7 +75,8 @@ export type GenerateImageResult = {
   /**
    * Image the client can render directly. A Runware CDN URL on the Runware
    * path; a `data:<mime>;base64,...` URI on the native OpenAI path when GPT
-   * image models return raw bytes instead of a hosted URL.
+   * image models return raw bytes instead of a hosted URL, and on
+   * OpenAI-compatible gateways that return inline `b64_json` only (e.g. Moark).
    */
   imageUrl: string;
   /**
@@ -250,7 +252,19 @@ function extensionFromMediaType(mediaType: string): string {
   return "png";
 }
 
-// OpenAI-compatible REST route (GPTGod, DALL-E proxies, etc.). Basic
+// Some gateways (e.g. Moark z-image-turbo) answer with inline base64 and no
+// hosted URL. Sniff the real format from the first bytes instead of trusting
+// an extension or response field — Moark returns PNG even when a client asks
+// for another format.
+function sniffImageMime(base64: string): string {
+  const head = base64.slice(0, 16);
+  if (head.startsWith("/9j/")) return "image/jpeg";
+  if (head.startsWith("UklGR")) return "image/webp";
+  if (head.startsWith("R0lGOD")) return "image/gif";
+  return "image/png";
+}
+
+// OpenAI-compatible REST route (GPTGod, DALL-E proxies, Moark, etc.). Basic
 // text-to-image only — no reference images on this path; for editing/anchoring
 // set IMAGE_PROVIDER=openai to take the native OpenAI path above.
 async function generateImageOpenAiCompatible(
@@ -278,6 +292,8 @@ async function generateImageOpenAiCompatible(
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.apiKey}`,
+        // Moark's gateway failover switch (matches their official SDK sample).
+        ...(hostMatches(base, ["moark.com"]) ? { "X-Failover-Enabled": "true" } : {}),
       },
       body: JSON.stringify({
         model: config.model,
@@ -308,9 +324,13 @@ async function generateImageOpenAiCompatible(
     }
 
     const data = json.data?.[0];
-    const imageUrl = data?.url;
+    const imageUrl =
+      data?.url ??
+      (typeof data?.b64_json === "string" && data.b64_json.length > 0
+        ? `data:${sniffImageMime(data.b64_json)};base64,${data.b64_json}`
+        : undefined);
     if (!imageUrl) {
-      throw new Error(`No image URL in OpenAI response: ${text.slice(0, 300)}`);
+      throw new Error(`No image URL or base64 data in OpenAI response: ${text.slice(0, 300)}`);
     }
     // Generate a mock UUID since OpenAI compatible endpoint doesn't have UUIDs
     return { imageUrl, imageUuid: crypto.randomUUID() };
@@ -350,6 +370,24 @@ const ASPECT_DIALECTS: AspectDialect[] = [
     fields: (portrait) => ({
       aspect_ratio: portrait ? "9:16" : "16:9",
       resolution: "1k",
+    }),
+  },
+  {
+    // Zhipu CogView (bigmodel.cn) only accepts a fixed size whitelist; the
+    // closest 3:4-ish entries are 864x1152 / 1152x864.
+    hosts: ["bigmodel.cn"],
+    fields: (portrait) => ({
+      size: portrait ? "864x1152" : "1152x864",
+    }),
+  },
+  {
+    // Moark (模力方舟) z-image-turbo rejects `size` outright ("参数无效 'size'")
+    // and takes explicit width/height instead; 1280x720 / 720x1280 keep the
+    // session's 16:9 / 9:16 framing exactly.
+    hosts: ["moark.com"],
+    fields: (portrait) => ({
+      width: portrait ? 720 : 1280,
+      height: portrait ? 1280 : 720,
     }),
   },
 ];
@@ -401,10 +439,10 @@ function isUnsupportedAspectError(err: unknown): boolean {
   // "size" requires adjacent context to avoid false-positive on unrelated
   // messages like "file size too large".
   const sizeHit = /\bsize\b/i.test(msg) &&
-    /argument|parameter|param|field/i.test(msg);
+    /argument|parameter|param|field|参数/i.test(msg);
   return (
     (specificHit || sizeHit) &&
-    /not supported|unsupported|unknown|invalid/i.test(msg)
+    /not supported|unsupported|unknown|invalid|无效/i.test(msg)
   );
 }
 
