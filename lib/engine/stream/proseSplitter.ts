@@ -9,6 +9,7 @@ import {
   synthesizeFallbackBeats,
 } from "../agents/writer";
 import { parseJsonLoose } from "../jsonParser";
+import { parseKnownSpeakerDialogue } from "@/lib/dialogue";
 
 // ──────────────────────────────────────────────────────────────────────
 //  proseSplitter — rule-based prose → Beat[] splitter.
@@ -16,8 +17,8 @@ import { parseJsonLoose } from "../jsonParser";
 //  The Writer now outputs continuous prose in the <story> segment instead
 //  of JSON beats. This module splits prose into RawBeat[] using lightweight
 //  markers (blank-line delimited paragraphs, <i> for inner monologue,
-//  「speaker：quote」 for NPC dialogue), then feeds the result through the
-//  existing coerceBeatsFromRaw pipeline to get fully validated Beat[].
+//  「speaker：quote」 or exact known `speaker：line` for NPC dialogue), then
+//  feeds the existing coerceBeatsFromRaw pipeline to get validated Beat[].
 //
 //  Zero extra LLM calls. Multiple degradation layers — never throws.
 // ──────────────────────────────────────────────────────────────────────
@@ -96,6 +97,22 @@ function classifyBlock(
     return {
       speaker,
       line,
+      lineDelivery: intent?.speakingTone || undefined,
+    };
+  }
+
+  // Some model replies omit the requested quote marks. Only accept an exact
+  // name from this scene's cast; arbitrary colon-led prose stays narration.
+  const unquotedDialogue = parseKnownSpeakerDialogue(trimmed, [
+    ...plan.cast,
+    ...(plan.characterIntents ?? []).map((intent) => intent.name),
+  ]);
+  if (unquotedDialogue) {
+    const intent = plan.characterIntents?.find(
+      (candidate) => candidate.name === unquotedDialogue.speaker,
+    );
+    return {
+      ...unquotedDialogue,
       lineDelivery: intent?.speakingTone || undefined,
     };
   }

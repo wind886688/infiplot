@@ -1,6 +1,6 @@
 # InfiPlot 项目交接文档（HANDOFF）
 
-> 最后更新：2026-12-18（晚上：修复旧小米 BYO 设置造成逐句混用 Fish/小米音色）
+> 最后更新：2026-12-18（夜间：修复角色名冒号对白被识别成旁白，并自动修补旧存档）
 > 项目位置：`F:\AI\AIstory`
 > 给下一个接手的人（或 AI）：先读完这份文档再动手。
 
@@ -20,6 +20,7 @@ InfiPlot 是一个「AI 互动视觉小说 / 文字冒险游戏」网页应用�
 4. 游戏页支持键盘（→ / 空格 / 回车 前进，← / 退格 回退）和手柄（A / 右 前进，B / 左 回退，长按连发）。2026-12-18 下午修好了这两套按键不生效的问题（见下面第 12 条），`pnpm typecheck` 已通过；**还没在真实浏览器里用手柄和键盘复测**。
 5. 修过两个「点了没反应 / 启动失败」的大坑（见下面「踩过的坑」）。
 6. 用户在 2026-12-16 确认「可以正常输入剧情、开始剧情了」。
+7. 2026-12-18 夜间修复对白识别：Writer 漏掉引号时，原解析器会把「陈然然：台词」整段当旁白；现在只对场景/存档中的已知角色名启用无引号对白识别，未知名字与普通叙述仍保持旁白。读入旧存档时会原地语义迁移这类对白并自动保存，不重开故事、不改 beat id/选项图；丢弃可能错误的旧音轨后重新按角色音色合成。仅在实际迁移时额外触发同场景重配音，避免 InsertBeat 等普通更新清空已有声音。`pnpm typecheck` 和 6 类解析/存档迁移断言通过；`pnpm lint` 仍调用 Next 16 已移除的 `next lint`，报“Invalid project directory ...\\lint”；当前浏览器里的实际播放仍待用户刷新后确认。
 
 **还没做的**：
 - 2026-12-18 下午：本地全部改动已提交到 `main` 分支并推送到用户的 GitHub fork（`https://github.com/wind886688/infiplot`，远程名 `fork`，提交 `d48bf0c`）。原来的 `origin` 仍指向原作者仓库 `zonghaoyuan/infiplot`，以后推送请用 `git push fork main`（当前 `main` 已默认跟踪 `fork/main`）。`.env.local` 在忽略名单里，没有上传，密钥只留在本机。
@@ -150,6 +151,11 @@ git status            # 看改了哪些文件
      - 修复：`getTtsProvider()` 即使有浏览器自带配音设置也会探测服务器真实服务商；游戏页等探测结果返回后再开始首批小米配音。服务器是 Fish 时整局改走服务器 Fish，保留原有设置但不采用；其他服务商仍可用自带小米。小米自带配音选中时，单句失败不再偷偷换另一家声音，改为静音并记入失败提示计数。
      - 验证：本轮 `pnpm typecheck` 通过。刷新游戏页后的真实端到端声音一致性仍待确认。此次只修调用路径，未删除浏览器保存的小米设置，也未记录/显示密钥。
      - 语音合成结果只保存在当前页面内存中，不随故事自动存档；服务器日志记录合成槽位/参考音和结果，不保存音频本体。刷新页面会重新按当前 provider 合成，不需要关闭整个游戏服务。
+16. **修复「陈然然：台词」被当成旁白，以及旧存档沿用旁白音轨**（2026-12-18 夜间）
+      - 原因：连续文本拆分器只认带引号的「角色名：「台词」」，所以 Writer 偶尔漏掉引号时会把已知角色的整段对白放进 narration，游戏画面署名/配音也随之走旁白。
+      - 修复：新增 `lib/dialogue.ts` 共用解析和旧存档迁移；新剧情仅在冒号前完整精确命中本场角色名单时才按对白处理，未知名字、叙述句、空台词仍按旁白；加载旧存档时把这类纯 narration beat 改成对应角色对白，保留 beat id、next/choices、游玩位置和故事记忆。迁移仅复制修改，不重写/重新生成剧情。
+      - 音频处理：旧角色对白缓存、正在合成的请求和对应 `.infiplot` 预制音轨会被清掉；刷新后当前场景按修复后的 speaker/line 重新合成，不会继续把旧旁白音频当角色声。重配音只由显式迁移计数器触发，不因 InsertBeat 产生的新 Scene 对象重新请求全场音频。
+      - 验证：`pnpm typecheck` 通过；临时 smoke check 覆盖无引号对白、带引号对白、未知人名、叙述冒号、空台词、多行混合文本，并检查修复后选项图、beat id、游玩记录、故事记忆和玩家昵称不变；通过。未直接在用户浏览器播放这条旧存档，因此最终听感待刷新后确认。详见 `历史/InfiPlotHANDOFF-2026-12-18-6.md`。
 
 ## 六、踩过的坑（很重要）
 
@@ -192,10 +198,9 @@ git status            # 看改了哪些文件
     → 新增日志：`[charDesigner 名字] fishSlot llm="..." valid=true/false voiceDescription="..."` 和 `[fish] provision 名字: slot=... by=llm/fallback/forced ref=... desc="..."`。`by=fallback` 表示 AI 没给出合法槽位、走了关键词兜底；`by=forced` 只用于旁白。
     → 现象：日志里陈圆圆、圆圆全是 `by=fallback`，而且开场时没有登记任何角色音色。原因是浏览器 localStorage 里还留着旧的小米自带 key（`infiplot:tts`），页面开场请求带了 `clientTts:true`，服务器就把 TTS 配置整个丢掉，CharacterDesigner 看不到 Fish 音色清单，开场也不登记音色；等自带小米 key 失败回退到服务器时，只能用兜底打分。
     → 修复：`lib/config.ts` 新增 `loadRequestEngineConfig(clientTts)`，`/api/start`、`/api/scene`、`/api/insert-beat` 都改用它。服务器本身跑 Fish 时，即使客户端带了 `clientTts:true` 也保留 Fish 配置（Fish 的「登记」只是本地查表，不联网、不花钱）；服务器是小米/StepFun 时仍然按原样丢掉。
-    → 修复：`lib/engine/director.ts` 在孤儿说话人兜底之前做两步规范化：① 把 `speaker === session.playerName` 的台词改回 `"你"`，并从 `activeCharacters` 去掉玩家名；② 说话人是某个已设计角色名的唯一前缀/后缀（如「圆圆」对「陈圆圆」）时，改写为正式角色名，复用已设计好的音色，不再另建孤儿音色。
+     → 修复：`lib/engine/director.ts` 在孤儿说话人兜底之前做两步规范化：① 把 `speaker === session.playerName` 的台词改回 `"你"`，并从 `activeCharacters` 去掉玩家名；② 说话人是某个已设计角色名的唯一前缀/后缀（如「圆圆」对「陈圆圆」）时，改写为正式角色名，复用已设计好的音色，不再另建孤儿音色。
     → 已验证：带 `clientTts:true` 调 `/api/start`（短测试故事），日志显示 `fishSlot llm="m_young_lead" valid=true`、`[fish] provision 顾言: slot=m_young_lead by=llm`，说明 LLM 选槽位已生效。
-    → 「土豆」是设置里的「玩家名字」：`components/PlayCanvas.tsx:249-250` 把说话人为 `"你"` 的台词署名换成玩家名字；玩家自己的台词本来就不配音（不给「你」生成立绘/配音是项目约定）。在设置里清空玩家名字就显示回「你」，填「陈立」就显示陈立。
-
+     → 「土豆」是设置里的「玩家名字」：`components/PlayCanvas.tsx:249-250` 把说话人为 `"你"` 的台词署名换成玩家名字；玩家自己的台词本来就不配音（不给「你」生成立绘/配音是项目约定）。在设置里清空玩家名字就显示回「你」，填「陈立」就显示陈立。
 12. **键盘/手柄翻页不生效的坑**（2026-12-18）
     → 键盘监听 effect 的依赖数组里没放 `onAdvance/onRetreat`（这两个函数每次渲染都是新的），回调一直拿着首次渲染时 `phase="loading-first"` 的旧闭包，所以永远提前 return。凡是在长生命周期监听（`keydown`、`requestAnimationFrame`、定时器）里调用随渲染变化的函数，都要用 ref 取最新版，或者把依赖补全。
     → 手柄轮询不能用 `axes[0]` 当十字键（那是左摇杆）；标准映射十字键是 `buttons[14]` 左、`buttons[15]` 右。另外边沿触发要「按下的那一帧立刻响应」，不能只等长按计时器。
@@ -205,7 +210,11 @@ git status            # 看改了哪些文件
 13. **刷新后角色音色退化，日志 `by=fallback`（2026-12-18）**
     → 不一定是 AI 没选好或网络差。先看日志里同一角色在刷新前是不是 `by=llm`：如果是，多半是中途某个合并函数把 `fishSlot` / `stepfunVoiceId` 丢了。凡是「合并新旧角色」的地方，除了 `voice`、立绘，还要保留这两个轻量选择字段。
     → `voice` 对象很大（小米带参考音频），存档前会删掉；`fishSlot` 很小，必须留下，刷新后服务器靠它重新登记 Fish 音色。
-    → 另一个容易漏的点：游戏页刚打开时「服务器用哪家配音」的探测是异步的。`fetchBeatAudio` 发请求时不能只在「已确认是 Fish」的分支里带 `fishSlot`，否则首句音频会赶在探测返回前发出、走错分支而 fallback。轻量的 `fishSlot` / `stepfunVoiceId` / `voiceDescription` 应该每个分支都带，只把很大的 `voice` 交给探测结果决定。
+     → 另一个容易漏的点：游戏页刚打开时「服务器用哪家配音」的探测是异步的。`fetchBeatAudio` 发请求时不能只在「已确认是 Fish」的分支里带 `fishSlot`，否则首句音频会赶在探测返回前发出、走错分支而 fallback。轻量的 `fishSlot` / `stepfunVoiceId` / `voiceDescription` 应该每个分支都带，只把很大的 `voice` 交给探测结果决定。
+
+14. **角色名后冒号的对白格式**（2026-12-18）
+     → Writer 有时会输出 `陈然然：台词` 而不是提示词要求的 `陈然然：「台词」`。解析时只能在冒号前完整、精确命中已知角色名后认作对白，不能仅因一段文字含冒号就切成对白。
+     → 旧存档的 scene-local beat id 会被音频缓存、选择图和访问记录引用；迁移时必须保留 id/next/visitedBeatIds/storyStateAfter，同时清除对应旧音轨并重新合成。昵称不能被当成 NPC 名；迁移候选只从角色表取名，并排除 `你` 和玩家昵称。重配音只在迁移时显式触发，不能依赖整个 Scene 对象变化，否则同场景 InsertBeat 会导致全场对白重复请求、浪费 TTS 配额。
 
 ## 九、修改历史
 
@@ -214,6 +223,7 @@ git status            # 看改了哪些文件
 - 2026-12-18：补修整页刷新后首句配音仍偶发 `by=fallback` 的问题——刷新时配音服务商探测未返回，`fetchBeatAudio` 走错分支没带 `fishSlot`；改为所有分支都带轻量音色字段。改 `app/[locale]/play/page.tsx`，`pnpm typecheck` 通过，实测带槽位请求 Fish 返回 200 且 `by=llm`。详见 `历史/InfiPlotHANDOFF-2026-12-18-3.md`。
 - 2026-12-18：给玩家自己的台词加配音——新增 `Session.playerVoice`、`designPlayerVoice`、`POST /api/player-voice` 和页面端玩家说话人识别；按主角设定选 Fish 主角槽/StepFun 预置音色，旧存档自动补一次。改 `lib/types/index.ts`、`lib/engine/prompts.ts`、`lib/engine/director.ts`、`lib/engine/orchestrator.ts`、`lib/engine/index.ts`、`lib/engine/agents/playerVoice.ts`、`lib/engineClient.ts`、`lib/persistence/sessionSlim.ts`、`lib/tts-client/index.ts`、`app/[locale]/play/page.tsx`、`app/api/player-voice/route.ts`、`AGENTS.md`；`pnpm typecheck` 通过，真实页面日志已出现玩家 `by=llm` 合成成功。详见 `历史/InfiPlotHANDOFF-2026-12-18-4.md`。
 - 2026-12-18：修复旧小米 BYO 配置与服务器 Fish 按台词逐句切换，改为 Fish 服务器整局优先，并阻止 BYO 单句失败后跨服务商兜底；未删除保存的设置。验证见 `历史/InfiPlotHANDOFF-2026-12-18-5.md`。
+- 2026-12-18：修复已知角色的无引号「角色名：台词」被当成旁白；旧存档打开时自动迁移这类 beat、清掉错误音轨并保留剧情/选择结构。`pnpm typecheck` 和解析/迁移断言通过；实际浏览器听感待刷新确认。详见 `历史/InfiPlotHANDOFF-2026-12-18-6.md`。
 
 ## 七、怎么退回上一版
 
@@ -232,3 +242,4 @@ git status            # 看改了哪些文件
 6. 玩的时候如果觉得「人物在不同场景里长得不一样」，那是 moark 纯文字生图、不参考立绘导致的，属于平台能力限制；想要人物一致就得换回支持参考图的模型（Runware 或原生 OpenAI gpt-image）。
 7. Fish 音色槽目前是「男 10 + 女 10 + 旁白 1」。如果以后想换某个音色，把新参考文件上传 Fish 拿到 id，改 `lib/tts-client/fish.ts` 的 `FISH_SLOTS` 里对应那一行，再跑一次 `pnpm enrich:firstacts:fish` 即可。
 8. 本机文字模型偶尔会把玩家「你」误当成一个叫「你说」的角色写进角色表（2026-12-18 实测遇到一次）。这不影响配音（兜底会给它合法音色），但属于文字模型抽风；如果经常出现，可以在角色整理的代码里把名字带「你」的假角色过滤掉。
+9. 刷新当前游戏页并继续现有旧存档，确认陈然然那句修复后显示为角色对白、重新使用角色音色；无需点「新故事」。

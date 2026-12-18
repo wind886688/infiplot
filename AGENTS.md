@@ -118,7 +118,7 @@ Use pnpm with Node >=22. `pnpm-lock.yaml` is the source of truth; `package-lock.
 - `pnpm dev`: local Next.js dev server.
 - `pnpm build`: production build for Vercel/default target.
 - `pnpm start`: run production server after building.
-- `pnpm lint`: Next.js built-in lint.
+- `pnpm lint`: currently broken; see the Next.js 16 `next lint` note below.
 - `pnpm typecheck`: `tsc --noEmit`.
 - `pnpm enrich:firstacts`: one-off enrichment of `public/home/firstact{,-portrait}/*.json` — adds `characters[i].stepfunVoiceId` via a TEXT-provider LLM call per character (uses `.env.local`). Idempotent; `--force` re-picks, `--only=f0,f1` filters, `--portrait` targets the portrait set.
 - `pnpm enrich:firstacts:fish`: deterministic, offline re-write of `characters[i].fishSlot` for all six prebaked card sets (`firstact`, `firstact-portrait` and their `-en`/`-ja` copies). Chinese sets are scored with `pickFishSlot(voiceDescription, name, { lead: index === 0 })` (first character = lead); en/ja inherit the slot of the same card/character index from the Chinese source. The 3 template-description characters in the portrait set are pinned in `SLOT_OVERRIDES` in `scripts/enrich-firstacts-fish.mjs`. Run it after changing the roster or the scorer; `--dry-run` previews.
@@ -126,7 +126,7 @@ Use pnpm with Node >=22. `pnpm-lock.yaml` is the source of truth; `package-lock.
 - `pnpm preview:cf`: local Cloudflare preview.
 - `pnpm deploy:cf`: Cloudflare deploy.
 
-There is no dedicated test framework, no Prettier config, and no standalone ESLint config. Before handing off code changes, run `pnpm typecheck` and `pnpm lint`; run `pnpm build` for routing, deployment, or provider initialization changes.
+There is no dedicated test framework, no Prettier config, and no standalone ESLint config. `pnpm lint` currently invokes the removed Next.js 16 `next lint` command and fails with `Invalid project directory provided, no such directory: ...\\lint`; until the script is replaced with a supported lint runner, report that limitation rather than treating it as a code failure. Before handing off code changes, run `pnpm typecheck`; run `pnpm build` for routing, deployment, or provider initialization changes.
 
 ## Coding Style & Imports
 

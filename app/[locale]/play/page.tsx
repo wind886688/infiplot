@@ -22,6 +22,7 @@ import { annotateClick } from "@/lib/annotateClient";
 import { loadClientTtsConfig } from "@/lib/clientTtsConfig";
 import { collectBeatAudioForExport } from "@/lib/exportAudio";
 import { saveStory, loadStorySession } from "@/lib/clientStoryPersistence";
+import { migrateLegacySessionDialogues } from "@/lib/dialogue";
 import { PRESETS } from "@/lib/presets";
 import {
   STORY_SHARE_STORAGE_KEY,
@@ -672,6 +673,9 @@ function PlayInner() {
   const [session, setSession] = useState<Session | null>(null);
   const [currentScene, setCurrentScene] = useState<Scene | null>(null);
   const [currentBeatId, setCurrentBeatId] = useState<string | null>(null);
+  // An old saved beat can be repaired without changing its scene id; bump this
+  // only for that migration so normal same-scene updates don't flush all TTS.
+  const [dialogueAudioRefreshToken, setDialogueAudioRefreshToken] = useState(0);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [beatAudioMap, setBeatAudioMap] = useState<Record<string, string>>({});
   // 旁白引子音频：带说话人的 beat 如果同时有 narration（编剧常用它写玩家的
@@ -804,14 +808,20 @@ function PlayInner() {
   // corrupt snapshot so the caller can fall back to normal bootstrap.
   const restorePlayResume = useCallback(
     async (snap: PlayResumeSnapshot): Promise<void> => {
-      const last = snap.session.history[snap.session.history.length - 1];
+      const migrated = migrateLegacySessionDialogues(snap.session);
+      clearAudioAfterDialogueRepair(migrated.changedAudioKeys);
+      if (migrated.changedAudioKeys.length > 0) {
+        setDialogueAudioRefreshToken((value) => value + 1);
+      }
+      const session = migrated.session;
+      const last = session.history[session.history.length - 1];
       if (!last?.scene) throw new Error("resume snapshot missing current scene");
 
       setOrientation(snap.orientation);
       visitedBeatsRef.current = [...snap.visitedBeats];
       lastImageOriginalUrlRef.current = snap.imageOriginalUrl;
 
-      setSession(snap.session);
+      setSession(session);
       setCurrentScene(last.scene);
       setCurrentBeatId(snap.beatId);
 
@@ -820,7 +830,7 @@ function PlayInner() {
       setImageUrl(blobUrl);
       await ready;
       setPhase("ready");
-      track("scene_reached", { scene_index: snap.session.history.length });
+      track("scene_reached", { scene_index: session.history.length });
 
       if (snap.pendingAction) setPendingReplayAction(snap.pendingAction);
     },
@@ -886,6 +896,24 @@ function PlayInner() {
   const exportingStoryRef = useRef(false);
   const exportingGalleryRef = useRef(false);
   const prebakedAudioRef = useRef<Record<string, string>>({});
+  function clearAudioAfterDialogueRepair(changedAudioKeys: string[]): void {
+    if (changedAudioKeys.length === 0) return;
+    for (const controller of beatAudioAbortRef.current.values()) controller.abort();
+    beatAudioAbortRef.current.clear();
+    setBeatAudioMap((previous) => {
+      for (const url of Object.values(previous)) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      }
+      return {};
+    });
+    setBeatNarrationAudioMap((previous) => {
+      for (const url of Object.values(previous)) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      }
+      return {};
+    });
+    for (const key of changedAudioKeys) delete prebakedAudioRef.current[key];
+  }
   // Original (CDN) URL of the currently-rendered scene image. Used as the key
   // to revoke its blob: URL when the scene swaps. We track the ORIGINAL URL,
   // not the blob URL, because blobUrlCache is keyed by original URL.
@@ -1450,14 +1478,14 @@ function PlayInner() {
     });
   }, []);
 
-  // (Re)synthesize each time the scene changes. Cancel any in-flight requests
-  // from the prior scene first — beat ids are scene-local ("b1" repeats across
-  // scenes) so a late arrival would land under the wrong beat otherwise.
+  // (Re)synthesize when entering a scene or explicitly repairing a saved beat.
+  // The token avoids refetching every line when an unrelated same-scene update
+  // (for example InsertBeat) creates a new scene object. Beat ids are scene-local.
   useEffect(() => {
     cancelBeatAudioFetches();
     clearBeatAudioMaps();
     prefetchSceneAudio();
-  }, [currentScene?.id, prefetchSceneAudio]);
+  }, [currentScene?.id, dialogueAudioRefreshToken, prefetchSceneAudio]);
 
   // ── Mute persistence (read is via the useState lazy initializer above) ─
   const toggleMuted = useCallback(() => {
@@ -2148,10 +2176,16 @@ function PlayInner() {
     if (storyId) {
       (async () => {
         // Browser-local store (IndexedDB) is async; load inside the IIFE.
-        const loadedSession = await loadStorySession(storyId);
-        if (!loadedSession) {
+        const storedSession = await loadStorySession(storyId);
+        if (!storedSession) {
           setError(t("play.savedStoryNotFound"));
           return;
+        }
+        const migrated = migrateLegacySessionDialogues(storedSession);
+        const loadedSession = migrated.session;
+        clearAudioAfterDialogueRepair(migrated.changedAudioKeys);
+        if (migrated.changedAudioKeys.length > 0) {
+          setDialogueAudioRefreshToken((value) => value + 1);
         }
         // Resume at the player's last position. Walk from the newest scene back
         // to the first and resume at the latest one that actually has a rendered
@@ -2179,7 +2213,10 @@ function PlayInner() {
         {
           const lastBeatCount =
             history[history.length - 1]?.scene?.beats?.length ?? 0;
-          lastSavedFingerprintRef.current = `${history.length}:${lastBeatCount}:${loadedSession.playerName ?? ""}:${playerVoiceFingerprint(loadedSession)}`;
+          lastSavedFingerprintRef.current =
+            migrated.changedAudioKeys.length === 0
+              ? `${history.length}:${lastBeatCount}:${loadedSession.playerName ?? ""}:${playerVoiceFingerprint(loadedSession)}`
+              : "";
         }
         try {
           const blobUrl = await getOrCreateBlobUrl(resumeScene.imageUrl);
