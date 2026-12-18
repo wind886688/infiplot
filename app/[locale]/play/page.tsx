@@ -29,13 +29,14 @@ import {
   parseStoryShareDoc,
   storyShareFilename,
 } from "@/lib/storyShare";
-import { provisionVoice, synthesize } from "@infiplot/tts-client";
+import { pickFishSlot, provisionVoice, synthesize } from "@infiplot/tts-client";
 import {
   startSession,
   requestScene,
   visionDecide,
   requestInsertBeat,
   getTtsProvider,
+  requestPlayerVoice,
   AuthRequiredError,
 } from "@/lib/engineClient";
 import type {
@@ -44,6 +45,7 @@ import type {
   Character,
   CharacterVoice,
   Orientation,
+  PlayerVoiceProfile,
   Scene,
   SceneExit,
   SceneResponse,
@@ -405,6 +407,50 @@ function findSoleChangeSceneChoice(scene: Scene): BeatChoice | null {
   return all.length === 1 ? all[0]! : null;
 }
 
+/** Stable autosave key for the player's own voice selectors. The bulky voice
+ *  audio is stripped before persistence, so keying on these tiny fields lets a
+ *  backfilled profile trigger a save and survive reload. */
+function playerVoiceFingerprint(session: Session): string {
+  const pv = session.playerVoice;
+  if (!pv) return "";
+  return [pv.fishSlot ?? "", pv.stepfunVoiceId ?? "", pv.voiceDescription ?? ""].join("|");
+}
+
+/** True for the POV speaker "你" (the Writer/Director canonical name) and for
+ *  the player's own UI nickname when a beat still carries it. */
+function isPlayerSpeaker(session: Session, speaker?: string): boolean {
+  const s = speaker?.trim();
+  if (!s) return false;
+  if (s === "你") return true;
+  const pn = session.playerName?.trim();
+  return !!pn && s === pn;
+}
+
+/** Present the player's own voice profile as a synth-ready Character so the
+ *  existing Fish/StepFun/Xiaomi request shaping works unchanged. The player
+ *  never enters Session.characters — this is a transient view only. */
+function playerVoiceSpeaker(session: Session): Character | undefined {
+  const pv = session.playerVoice;
+  if (!pv) return undefined;
+  // Fish: the player is always the protagonist, so a missing / accidental
+  // `_extra` slot is rebuilt as a `_lead` slot from the same voice card. This
+  // also repairs sessions backfilled while the lead-slot normalizer was off.
+  const fallbackFishSlot = pickFishSlot(pv.voiceDescription ?? "", "player", {
+    lead: true,
+  });
+  const fishSlot =
+    pv.fishSlot && !pv.fishSlot.endsWith("_extra") ? pv.fishSlot : fallbackFishSlot;
+  return {
+    name: "player",
+    voiceDescription: pv.voiceDescription,
+    fishSlot,
+    ...(pv.stepfunVoiceId ? { stepfunVoiceId: pv.stepfunVoiceId } : {}),
+    // Fish provisioning is a pure slot lookup, so let the server re-resolve
+    // from fishSlot instead of echoing a possibly stale baked reference.
+    ...(pv.voice && pv.voice.provider !== "fish" ? { voice: pv.voice } : {}),
+  };
+}
+
 function prefetchScenePath(
   pool: Map<string, PrefetchEntry>,
   // Resolved-prefetch sink for the gallery export. Every successful resolve
@@ -470,6 +516,9 @@ function prefetchScenePath(
           ...baseSession,
           characters: data.characters,
           storyState: data.storyState,
+          ...(baseSession.playerVoice ?? data.playerVoice
+            ? { playerVoice: baseSession.playerVoice ?? data.playerVoice }
+            : {}),
         };
         prefetchScenePath(
           pool,
@@ -790,6 +839,10 @@ function PlayInner() {
   // changes so stale in-flight requests can't poison the new scene's map
   // (beat ids like "b1" are scene-local and would collide across scenes).
   const beatAudioAbortRef = useRef<Map<string, AbortController>>(new Map());
+  // Legacy-session backfill bookkeeping for the player's own voice: one
+  // in-flight request and one attempt per session id per page load.
+  const playerVoicePendingRef = useRef<Set<string>>(new Set());
+  const playerVoiceAttemptedRef = useRef<Set<string>>(new Set());
   // Mirrors `muted` so the closure-stable fetchBeatAudio (deps []) can gate on
   // it. Muting stops TTS *synthesis*, not just playback — TTS is the only sound
   // source, so synthesizing audio the user can't hear just burns quota.
@@ -808,13 +861,14 @@ function PlayInner() {
   );
   const byoTtsRef = useRef<TtsConfig | null>(byoTtsConfig);
   // Server TTS provider (probed once at mount via /api/tts-provider). Used by
-  // fetchBeatAudio to decide which voice fields to send: when the server runs
-  // StepFun, omit the ~220KB Xiaomi `voice` and send stepfunVoiceId /
-  // voiceDescription instead (saves Fast Origin Transfer bandwidth). null =
-  // probe failed or server has no TTS; fetchBeatAudio then sends defensively
-  // and the server normalizes. Ignored entirely in BYO mode (byoTtsRef wins).
+  // fetchBeatAudio to choose one provider consistently: Fish server voices take
+  // precedence over a persisted Xiaomi BYO key; for other server providers,
+  // BYO remains available. When the server runs StepFun, omit the ~220KB Xiaomi
+  // `voice` and send stepfunVoiceId / voiceDescription instead. null = probe
+  // failed or server has no TTS; requests send voice fields defensively.
   const [serverTtsProvider, setServerTtsProvider] = useState<TtsProvider>(null);
   const serverTtsProviderRef = useRef<TtsProvider>(null);
+  const serverTtsProviderPromiseRef = useRef<Promise<TtsProvider> | null>(null);
   // BYO voice cache (see resolveByoVoice). Keyed by character name; persists
   // across scenes so each speaker is provisioned at most once per session.
   const provisionedVoicesRef = useRef<Map<string, Promise<CharacterVoice>>>(
@@ -913,7 +967,7 @@ function PlayInner() {
     const history = session.history ?? [];
     if (history.length < 1) return;
     const lastBeatCount = history[history.length - 1]?.scene?.beats?.length ?? 0;
-    const fingerprint = `${history.length}:${lastBeatCount}:${session.playerName ?? ""}`;
+    const fingerprint = `${history.length}:${lastBeatCount}:${session.playerName ?? ""}:${playerVoiceFingerprint(session)}`;
     if (fingerprint === lastSavedFingerprintRef.current) return;
     lastSavedFingerprintRef.current = fingerprint; // optimistic; rolled back on failure
     const snapshot = session;
@@ -951,17 +1005,22 @@ function PlayInner() {
     setVisionClickEnabled(readStoredVisionClick());
   }, []);
 
-  // Probe the server's TTS provider ONCE at mount. Non-BYO users need this so
+  // Probe the server's TTS provider ONCE at mount. This is also needed in BYO
+  // mode to avoid mixing a saved Xiaomi key with Fish on a per-line failure.
+  // Non-BYO users need this so
   // fetchBeatAudio can skip the ~220KB Xiaomi reference audio when the server
-  // runs StepFun. BYO users never read this ref (byoTtsRef takes precedence),
-  // but the probe is harmless and cheap, so we run it unconditionally and let
-  // getTtsProvider short-circuit for BYO. AuthRequiredError is handled by the
-  // bootstrap flow's handleAuthError; other errors degrade to null silently.
+  // runs StepFun. AuthRequiredError is handled by the bootstrap flow's
+  // handleAuthError; other errors degrade to null silently.
   useEffect(() => {
     let cancelled = false;
-    getTtsProvider()
+    const probe = getTtsProvider();
+    serverTtsProviderPromiseRef.current = probe;
+    probe
       .then((p) => {
-        if (!cancelled) setServerTtsProvider(p);
+        if (!cancelled) {
+          serverTtsProviderRef.current = p;
+          setServerTtsProvider(p);
+        }
       })
       .catch((e) => {
         if (!cancelled && e instanceof AuthRequiredError) {
@@ -1150,6 +1209,7 @@ function PlayInner() {
         lineDelivery?: string;
         narration?: string;
       },
+      opts?: { skipPrelude?: boolean },
     ): Promise<void> => {
       if (mutedRef.current) return; // 静音 → 不合成 TTS（避免无谓的调用与花费）。
       // 「首页选关闭」也走这条路：bootstrap 时 muted 已被初始化为 true。
@@ -1164,7 +1224,7 @@ function PlayInner() {
 
       // 带说话人的 beat 若同时带 narration（编剧常用它描述玩家的动作），
       // 这段旁白用旁白音色单独合成，作为「引子」先播，再播角色台词。
-      if (beat.narration) {
+      if (beat.narration && !opts?.skipPrelude) {
         void fetchNarrationAudio(beat.id, beat.narration, "prelude");
       }
 
@@ -1179,11 +1239,26 @@ function PlayInner() {
         }
       }
 
-      const speaker = sess.characters.find((c) => c.name === beat.speaker);
+      const speaker = isPlayerSpeaker(sess, beat.speaker)
+        ? playerVoiceSpeaker(sess)
+        : sess.characters.find((c) => c.name === beat.speaker);
       if (!speaker) return;
 
-      const byo = byoTtsRef.current;
-      const serverProvider = serverTtsProviderRef.current;
+      let serverProvider = serverTtsProviderRef.current;
+      const savedByo = byoTtsRef.current;
+      // If a saved BYO key exists, wait for the one-time server probe before
+      // synthesizing. Otherwise the opening beats could use Xiaomi while later
+      // beats switch to Fish as soon as the probe resolves.
+      if (savedByo && serverProvider === null && serverTtsProviderPromiseRef.current) {
+        try {
+          serverProvider = await serverTtsProviderPromiseRef.current;
+        } catch {
+          serverProvider = null;
+        }
+      }
+      // Fish is the project's configured voice roster. Do not let an old BYO
+      // Xiaomi setting or a per-line Xiaomi failure silently change timbre.
+      const byo = serverProvider === "fish" ? null : savedByo;
       // What we need to synthesize depends on the path:
       //   - BYO (xiaomi): baked voice OR voiceDescription to provision locally.
       //   - Server stepfun: stepfunVoiceId or voiceDescription — no Xiaomi
@@ -1212,10 +1287,9 @@ function PlayInner() {
       beatAudioAbortRef.current.set(beat.id, abort);
       try {
         let audioUrl: string | null = null;
-        // Server-side synth path — shared by the no-BYO case and the BYO
-        // fallback. Returns the audio URL, or null when the server had nothing
-        // to say (204 / error / empty body); those misses bump the strike
-        // counter that drives the silence nudge.
+        // Server-side synth path. Returns the audio URL, or null when the
+        // server had nothing to say (204 / error / empty body); those misses
+        // bump the strike counter that drives the silence nudge.
         const runServerSynth = async (): Promise<string | null> => {
           // Shape the body by the probed provider so we don't waste Fast
           // Origin Transfer bandwidth on the ~220KB Xiaomi reference audio
@@ -1232,31 +1306,24 @@ function PlayInner() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               beat: { id: beat.id, line: beat.line, lineDelivery: beat.lineDelivery },
-              ...(isFishServer
-                ? {
-                    // Fish：voice 只有 reference_id + model（几十字节），直接带上
-                    // 走服务端快路径；再附槽位/描述，让服务端在 provider 不匹配时
-                    // 重新 provision。
-                    voice:
-                      speaker.voice?.provider === "fish" ? speaker.voice : undefined,
-                    fishSlot: speaker.fishSlot,
-                    voiceDescription: speaker.voiceDescription,
-                    characterName: speaker.name,
-                  }
+              // Lightweight voice selectors are always sent. After a full page
+              // reload the provider probe is still in flight when the first
+              // beats request audio, so the body used to land in the
+              // unknown-provider branch (which omitted fishSlot) and Fish
+              // silently re-picked the voice by keyword. Sending the selector
+              // in every branch removes that race; only the bulky Xiaomi
+              // `voice` is gated on the probe.
+              voice: isFishServer
+                ? speaker.voice?.provider === "fish"
+                  ? speaker.voice
+                  : undefined
                 : isStepfunServer
-                ? {
-                    stepfunVoiceId: speaker.stepfunVoiceId,
-                    voiceDescription: speaker.voiceDescription,
-                    characterName: speaker.name,
-                  }
-                : {
-                    voice: speaker.voice,
-                    // Defensive fallback fields (lightweight) — let the server
-                    // re-provision if speaker.voice.provider ≠ server provider.
-                    stepfunVoiceId: speaker.stepfunVoiceId,
-                    voiceDescription: speaker.voiceDescription,
-                    characterName: speaker.name,
-                  }),
+                ? undefined
+                : speaker.voice,
+              fishSlot: speaker.fishSlot,
+              stepfunVoiceId: speaker.stepfunVoiceId,
+              voiceDescription: speaker.voiceDescription,
+              characterName: speaker.name,
             }),
             signal: abort.signal,
           });
@@ -1283,10 +1350,10 @@ function PlayInner() {
         if (byo) {
           // Client-direct: provision (once per speaker, cached) + synth against
           // Xiaomi with the user's own key — the key never touches our server.
-          // On any failure (bad/expired key, quota, network) fall back to the
-          // server path so audio still plays when the server has its own TTS
-          // config; a stale BYO key then degrades to the server voice instead
-          // of killing the sound entirely.
+          // Do not fall back to a different provider for just this beat: that
+          // made a single role change timbre when Xiaomi failed but Fish
+          // succeeded. Fish-server sessions never enter this branch; when BYO
+          // is the chosen provider, a failed line stays silent instead.
           try {
             const voice = await resolveByoVoice(
               provisionedVoicesRef.current,
@@ -1302,9 +1369,10 @@ function PlayInner() {
               abort.signal,
             );
             audioUrl = `data:${out.mimeType};base64,${out.audioBase64}`;
-          } catch {
+          } catch (e) {
             if (!abort.signal.aborted) {
-              audioUrl = await runServerSynth();
+              console.warn(`[beat-audio ${beat.id}] client TTS failed; not mixing providers:`, e);
+              setSilenceStrikes((n) => Math.min(n + 1, 99));
             }
           }
         } else {
@@ -1425,6 +1493,53 @@ function PlayInner() {
     clearBeatAudioMaps();
     prefetchSceneAudio();
   }, [muted, prefetchSceneAudio]);
+
+  // ── Legacy-session player-voice backfill ──────────────────────────────
+  // Sessions saved before playerVoice existed have no timbre for the POV
+  // speaker "你". Design one once from the role the player is playing, store
+  // it on the carried Session (the autosave fingerprint picks it up), and
+  // synthesize any player lines in the current scene that were skipped on the
+  // first pass. A session that already has a profile is never re-designed.
+  const activeSessionId = session?.id ?? null;
+  const hasPlayerVoice = !!session?.playerVoice;
+  useEffect(() => {
+    if (!activeSessionId || hasPlayerVoice) return;
+    if (
+      playerVoicePendingRef.current.has(activeSessionId) ||
+      playerVoiceAttemptedRef.current.has(activeSessionId)
+    ) {
+      return;
+    }
+    const sid = activeSessionId;
+    const snap = sessionRef.current;
+    if (!snap || snap.id !== sid) return;
+    playerVoicePendingRef.current.add(sid);
+    void (async () => {
+      try {
+        const pv = await requestPlayerVoice(snap, !!byoTtsRef.current);
+        if (!pv) return;
+        setSession((prev) => {
+          if (!prev || prev.id !== sid || prev.playerVoice) return prev;
+          return { ...prev, playerVoice: pv };
+        });
+        if (mutedRef.current) return;
+        const scene = currentSceneRef.current;
+        const sess = sessionRef.current;
+        if (!scene || !sess || sess.id !== sid) return;
+        const withVoice: Session = { ...sess, playerVoice: pv };
+        for (const b of scene.beats) {
+          if (b.speaker && b.line && isPlayerSpeaker(withVoice, b.speaker)) {
+            void fetchBeatAudio(withVoice, b, { skipPrelude: true });
+          }
+        }
+      } catch (e) {
+        console.warn("[playerVoice] backfill failed:", e);
+      } finally {
+        playerVoicePendingRef.current.delete(sid);
+        playerVoiceAttemptedRef.current.add(sid);
+      }
+    })();
+  }, [activeSessionId, hasPlayerVoice, fetchBeatAudio]);
 
   const handleSettingsSaved = useCallback(
     (settings: { playerName: string; visionClickEnabled: boolean; ttsConfigured: boolean }) => {
@@ -1748,10 +1863,11 @@ function PlayInner() {
         setPresentation(false);
       } else if (e.key === "ArrowRight" || e.key === " " || e.key === "Enter") {
         e.preventDefault();
-        onAdvance();
+        // 走 ref 取最新的 onAdvance，避免闭包停留在首次渲染的 phase。
+        if (!e.repeat) onAdvanceRef.current?.();
       } else if (e.key === "ArrowLeft" || e.key === "Backspace") {
         e.preventDefault();
-        onRetreat();
+        if (!e.repeat) onRetreatRef.current?.();
       }
     }
     function onFullscreenChange() {
@@ -1784,8 +1900,11 @@ function PlayInner() {
     let retreatDownAt = 0;
 
     function poll() {
+      raf = requestAnimationFrame(poll);
       if (phaseRef.current !== "ready") {
-        raf = requestAnimationFrame(poll);
+        // 不在 ready 时清掉按住状态，避免加载完成后误触发连发。
+        advanceHeld = false;
+        retreatHeld = false;
         return;
       }
       const pads = navigator.getGamepads?.() ?? [];
@@ -1797,33 +1916,42 @@ function PlayInner() {
         const buttons = pad.buttons ?? [];
         const a = buttons[0]?.pressed ?? false; // A
         const b = buttons[1]?.pressed ?? false; // B
-        const right = axes[0]! > 0.75; // 十字键右
-        const left = axes[0]! < -0.75; // 十字键左
-        advance ||= a || right;
-        retreat ||= b || left;
+        // 标准映射里十字键是 buttons[14]（左）/ buttons[15]（右）；
+        // 左摇杆是 axes[0]。两种都认，兼容不同手柄。
+        const dpadRight = buttons[15]?.pressed ?? false;
+        const dpadLeft = buttons[14]?.pressed ?? false;
+        const stickX = axes[0] ?? 0;
+        advance ||= a || dpadRight || stickX > 0.75;
+        retreat ||= b || dpadLeft || stickX < -0.75;
       }
       const now = performance.now();
-      if (advance !== advanceHeld) {
-        advanceHeld = advance;
-        if (advance) advanceDownAt = now;
-      }
-      if (retreat !== retreatHeld) {
-        retreatHeld = retreat;
-        if (retreat) retreatDownAt = now;
-      }
-      if (advance && now - advanceDownAt > repeatDelay) {
-        if (now - lastAdvance >= repeatInterval) {
+      // 按下那一刻立刻翻一页；按住超过 0.4s 后才开始每 0.15s 连发。
+      if (advance) {
+        if (!advanceHeld) {
+          advanceHeld = true;
+          advanceDownAt = now;
+          lastAdvance = now;
+          onAdvanceRef.current?.();
+        } else if (now - advanceDownAt >= repeatDelay && now - lastAdvance >= repeatInterval) {
           lastAdvance = now;
           onAdvanceRef.current?.();
         }
+      } else {
+        advanceHeld = false;
       }
-      if (retreat && now - retreatDownAt > repeatDelay) {
-        if (now - lastRetreat >= repeatInterval) {
+      if (retreat) {
+        if (!retreatHeld) {
+          retreatHeld = true;
+          retreatDownAt = now;
+          lastRetreat = now;
+          onRetreatRef.current?.();
+        } else if (now - retreatDownAt >= repeatDelay && now - lastRetreat >= repeatInterval) {
           lastRetreat = now;
           onRetreatRef.current?.();
         }
+      } else {
+        retreatHeld = false;
       }
-      raf = requestAnimationFrame(poll);
     }
     raf = requestAnimationFrame(poll);
     return () => cancelAnimationFrame(raf);
@@ -2046,12 +2174,12 @@ function PlayInner() {
         }
         // Pure read: prime the autosave fingerprint so loading doesn't re-save /
         // bump rev / reorder the list. Must match the effect's fingerprint shape
-        // exactly (scene count + last-scene beat count + playerName) or the first
-        // render would re-persist.
+        // exactly (scene count + last-scene beat count + playerName + player
+        // voice selectors) or the first render would re-persist.
         {
           const lastBeatCount =
             history[history.length - 1]?.scene?.beats?.length ?? 0;
-          lastSavedFingerprintRef.current = `${history.length}:${lastBeatCount}:${loadedSession.playerName ?? ""}`;
+          lastSavedFingerprintRef.current = `${history.length}:${lastBeatCount}:${loadedSession.playerName ?? ""}:${playerVoiceFingerprint(loadedSession)}`;
         }
         try {
           const blobUrl = await getOrCreateBlobUrl(resumeScene.imageUrl);
@@ -2153,6 +2281,7 @@ function PlayInner() {
             },
           ],
           characters: data.characters,
+          ...(data.playerVoice ? { playerVoice: data.playerVoice } : {}),
           storyState: data.storyState,
           styleReferenceImage: data.styleReferenceImage,
           orientation: data.scene.orientation ?? sessionOrientation,
@@ -2260,21 +2389,32 @@ function PlayInner() {
     setCurrentBeatId(beat.next.nextBeatId);
   }
 
-  // 手柄回退一步：回到 visitedBeatsRef 的倒数第二个（当前这句是最后一个）。
-  // 头像/立绘不回退，只回退文字剧情；回退后同屏音频自动重新合成。
+  // 手柄/键盘回退一步：把 visitedBeatsRef 当成走过的路径栈，退掉当前这句，
+  // 回到上一句（同时把 session 里的 visitedBeatIds 截短，避免回退后的旧分支
+  // 还留在剧情上下文里）。头像/立绘不回退，只回退文字剧情；回退后同屏音频自动重新合成。
   function onRetreat() {
     if (phase !== "ready") return;
     const visited = visitedBeatsRef.current;
-    if (visited.length < 2) return;
-    // 当前句不在末尾（说明已回退过）不重复处理。
-    if (visited.at(-1) !== currentBeatId) {
-      // 回退到倒数第二个；如果当前句就是末尾，则回到倒数第二个。
-      const target = visited.at(-2);
-      if (target && target !== currentBeatId) setCurrentBeatId(target);
-      return;
-    }
-    const target = visited.at(-2);
-    if (target) setCurrentBeatId(target);
+    const currentId = currentBeatId ?? currentBeatRef.current?.id;
+    if (!currentId) return;
+    const idx = visited.lastIndexOf(currentId);
+    if (idx <= 0) return;
+    const target = visited[idx - 1];
+    if (!target || target === currentId) return;
+    const nextVisited = visited.slice(0, idx);
+    visitedBeatsRef.current = nextVisited;
+    setCurrentBeatId(target);
+    setSession((s) => {
+      if (!s) return s;
+      return {
+        ...s,
+        history: s.history.map((h, i, arr) =>
+          i === arr.length - 1
+            ? { ...h, visitedBeatIds: [...nextVisited] }
+            : h,
+        ),
+      };
+    });
   }
 
   // 稳定回调引用，供 gamepad effect（deps []）读取最新实现而不重建 rAF 循环。
@@ -2335,6 +2475,9 @@ function PlayInner() {
         ],
         characters: result.characters,
         storyState: result.storyState,
+        ...(base.playerVoice ?? result.playerVoice
+          ? { playerVoice: base.playerVoice ?? result.playerVoice }
+          : {}),
       };
       visitedBeatsRef.current = [result.scene.entryBeatId];
       setSession(newSession);

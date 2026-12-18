@@ -4,6 +4,7 @@ import {
   visionDecide as visionDecideClient,
   classifyFreeform as classifyFreeformClient,
   requestInsertBeat as requestInsertBeatClient,
+  designPlayerVoice,
 } from "@infiplot/engine";
 import {
   readStoredModelConfig,
@@ -18,6 +19,7 @@ import type {
   EngineConfig,
   InsertBeatRequest,
   InsertBeatResponse,
+  PlayerVoiceProfile,
   SceneRequest,
   SceneResponse,
   SceneStreamEvent,
@@ -98,7 +100,16 @@ function mergeCharactersPreserveVoice(
   return remote.map((c) => {
     const prev = localByName.get(c.name);
     if (!prev) return c;
-    return { ...c, voice: c.voice ?? prev.voice };
+    return {
+      ...c,
+      voice: c.voice ?? prev.voice,
+      // Persisted sessions slim `voice` away but keep the lightweight voice
+      // selector. The server response omits voices for known characters, so
+      // re-attach the selector as well — otherwise after a reload the next
+      // /api/beat-audio request has no slot and Fish falls back to keywords.
+      fishSlot: c.fishSlot ?? prev.fishSlot,
+      stepfunVoiceId: c.stepfunVoiceId ?? prev.stepfunVoiceId,
+    };
   });
 }
 
@@ -182,13 +193,11 @@ async function fetchSSE<T>(
 // Probe the server's TTS provider so fetchBeatAudio can shape its request body
 // (skip the ~220KB Xiaomi reference audio when the server runs StepFun).
 //
-// BYO precedence: when the browser has a client model config (BYO mode),
-// voice synthesis always runs locally against the user's own Xiaomi key, so
-// the server provider is irrelevant — return "xiaomi" synchronously without a
-// round-trip. Non-BYO → GET /api/tts-provider. Errors degrade to null (the
-// caller then sends voice fields defensively and the server normalizes).
+// Report the server provider even when a client-side BYO key exists. The play
+// page needs this to keep one voice provider for the whole scene/session rather
+// than silently switching between Xiaomi and Fish on individual failures.
+// Errors degrade to null; the caller sends voice fields defensively.
 export async function getTtsProvider(): Promise<TtsProvider> {
-  if (getClientConfig()) return "xiaomi";
   try {
     const data = await getJson<{ provider: TtsProvider }>("/api/tts-provider");
     return data.provider;
@@ -200,6 +209,27 @@ export async function getTtsProvider(): Promise<TtsProvider> {
     console.warn("[getTtsProvider] probe failed, assuming unknown:", e);
     return null;
   }
+}
+
+/**
+ * Backfill the player's own voice ("你") for sessions saved before
+ * playerVoice existed. BYO model configs design it locally; otherwise the
+ * stateless /api/player-voice route does. Returns undefined when TTS is off
+ * or the design failed — callers just keep playing without a player voice.
+ */
+export async function requestPlayerVoice(
+  session: Session,
+  clientTts: boolean,
+): Promise<PlayerVoiceProfile | undefined> {
+  const config = getClientConfig();
+  if (config) {
+    return designPlayerVoice(config, session, session.storyState);
+  }
+  const data = await postJson<{ playerVoice?: PlayerVoiceProfile | null }>(
+    "/api/player-voice",
+    { session: stripVoicesForTransport(session), clientTts },
+  );
+  return data.playerVoice ?? undefined;
 }
 
 export async function startSession(

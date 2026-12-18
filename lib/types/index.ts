@@ -296,6 +296,27 @@ export type Character = {
   fishSlot?: string;
 } & CharacterPersona;
 
+/**
+ * The player's own voice (the POV character "你").
+ *
+ * The player is never part of `Session.characters` — Writer, CharacterDesigner
+ * and Painter all treat "你" as the audience proxy. Their spoken lines still
+ * need a voice, so this compact profile carries a separately-designed card
+ * keyed by the role the player is playing (from `StoryState.protagonist`).
+ * Kept outside `characters` so no existing NPC-only logic ever mistakes it
+ * for a character on screen.
+ */
+export type PlayerVoiceProfile = {
+  /** Chinese voice-acting direction card (same rules as Character.voiceDescription). */
+  voiceDescription: string;
+  /** Chosen Fish slot id (validated against the roster). */
+  fishSlot?: string;
+  /** Chosen StepFun preset id (validated against the catalog). */
+  stepfunVoiceId?: string;
+  /** Provisioned voice. Stripped by the persistence/transport slim, like Character.voice. */
+  voice?: CharacterVoice;
+};
+
 /** A single beat's synthesized audio, attached to the response. */
 export type BeatAudio = {
   base64: string;
@@ -388,6 +409,12 @@ export type Session = {
   history: SceneHistoryEntry[];
   /** Character registry — accumulates across scenes; voices + portraits persist for reuse. */
   characters: Character[];
+  /**
+   * Voice for the player's own spoken lines ("你"). Optional for back-compat
+   * with sessions saved before player voice existed; the play page backfills
+   * it through /api/player-voice and persists the lightweight selectors.
+   */
+  playerVoice?: PlayerVoiceProfile;
   /**
    * Persistent story bible + evolving narrative memory. Set at session start
    * by the Architect, carried by the client across every /api/scene call, and
@@ -594,6 +621,8 @@ export type StartResponse = {
   imageUrl: string;
   /** Character registry with voice references + visual cards provisioned. */
   characters: Character[];
+  /** Voice for the player's own spoken lines ("你"). */
+  playerVoice?: PlayerVoiceProfile;
   /** Story bible created by the Architect + updated by the opening scene's
    *  Writer. The client persists this into the session for later /api/scene calls. */
   storyState: StoryState;
@@ -615,6 +644,12 @@ export type SceneResponse = {
   /** Public CDN URL (or data URI in MOCK_IMAGE mode) for the rendered scene background. */
   imageUrl: string;
   characters: Character[];
+  /**
+   * Present only when this response newly designed the player's voice (e.g.
+   * the first scene generated from a legacy session). Existing profiles stay
+   * on the client and are not echoed back.
+   */
+  playerVoice?: PlayerVoiceProfile;
   /** Story bible after this scene's Writer applied its update. The client
    *  must persist this back into the session so the throughline survives the
    *  next scene cut. */

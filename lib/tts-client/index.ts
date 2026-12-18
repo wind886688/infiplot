@@ -6,6 +6,7 @@ import {
   fishSynthesize,
   isFish,
   isValidFishSlot,
+  pickFishSlot,
   type FishProvisionOptions,
 } from "./fish";
 import {
@@ -27,6 +28,7 @@ export {
   formatStepfunCatalogForPrompt,
   isFish,
   isValidFishSlot,
+  pickFishSlot,
   formatFishSlotCatalogForPrompt,
   fishNarratorVoice,
 };

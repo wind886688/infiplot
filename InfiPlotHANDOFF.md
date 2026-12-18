@@ -1,6 +1,6 @@
 # InfiPlot 项目交接文档（HANDOFF）
 
-> 最后更新：2026-12-18（下午：Fish 配音按参考音色重做；本地改动已推送到 GitHub fork）
+> 最后更新：2026-12-18（晚上：修复旧小米 BYO 设置造成逐句混用 Fish/小米音色）
 > 项目位置：`F:\AI\AIstory`
 > 给下一个接手的人（或 AI）：先读完这份文档再动手。
 
@@ -16,8 +16,8 @@ InfiPlot 是一个「AI 互动视觉小说 / 文字冒险游戏」网页应用�
 
 1. 文字模型换成本机的 **basalt**（端口 47631，模型 qwen4-35b-a3b-uncensored），不用花钱的在线文字接口。
 2. 图片走 **moark（模力方舟）的 z-image-turbo**（`https://api.moark.com/v1`，2026-12-18 接入，已真实开局验证）。旧的智谱 CogView 配置已从 `.env.local` 换掉，但代码里的适配还留着，随时可以换回去。
-3. 配音接入 **Fish Audio**：音色全部来自 `F:\AI\AIAudio\ReferanceVoice` 里的参考音色文件。旁白固定用 `fbe02f8306fc4d3d915e9871722a39d5`；角色按「性别（男/女）× 年龄（老年/中年/青年/少年/童年）× 主角/配角」共 20 个槽位分配（加上旁白一共 21 个）。AI 写角色时直接挑槽位，挑不到就按角色的声音描述（`voiceDescription`）自动打分兜底；带旁白的台词会拆成「旁白引子 + 台词」两段播。首页 6 套预置卡（中/英/日文）已全部写入槽位。
-4. 游戏页支持键盘（→ / 空格 / 回车 前进，← / 退格 回退）和手柄（A / 右 前进，B / 左 回退，长按连发）。
+3. 配音接入 **Fish Audio**：音色全部来自 `F:\AI\AIAudio\ReferanceVoice` 里的参考音色文件。旁白固定用 `fbe02f8306fc4d3d915e9871722a39d5`；角色按「性别（男/女）× 年龄（老年/中年/青年/少年/童年）× 主角/配角」共 20 个槽位分配（加上旁白一共 21 个）。AI 写角色时直接挑槽位，挑不到就按角色的声音描述（`voiceDescription`）自动打分兜底；带旁白的台词会拆成「旁白引子 + 台词」两段播。首页 6 套预置卡（中/英/日文）已全部写入槽位。玩家自己的台词现在也有配音：新开局时由文字模型根据「故事主角设定 + 世界观」判断玩家扮演的人物，给一份独立的 `playerVoice` 音色档案（Fish 走主角槽，StepFun 走预置音色）；旧存档打开时会自动补一次。玩家不进入角色列表，也不会生成立绘。
+4. 游戏页支持键盘（→ / 空格 / 回车 前进，← / 退格 回退）和手柄（A / 右 前进，B / 左 回退，长按连发）。2026-12-18 下午修好了这两套按键不生效的问题（见下面第 12 条），`pnpm typecheck` 已通过；**还没在真实浏览器里用手柄和键盘复测**。
 5. 修过两个「点了没反应 / 启动失败」的大坑（见下面「踩过的坑」）。
 6. 用户在 2026-12-16 确认「可以正常输入剧情、开始剧情了」。
 
@@ -120,6 +120,36 @@ git status            # 看改了哪些文件
     - `lib/engine/voice.ts` 的 `synthesizeBeat`：每句合成完的耗时后面加上实际用的音色，例如 `[voice b18] synth=3239ms fishSlot=f_young_extra ref=faccba1a`。
     - 日志位置：`F:\AI\AIstory\.next\dev\logs\next-development.log`（每行一条 JSON，看 `message` 字段）。`pnpm typecheck` 通过。
     - 首次用新日志查到的情况：某局角色设计阶段只设计了「陈圆圆」（`[charDesigner 陈圆圆] design LLM`），但台词里说话人写的是「圆圆」，名字对不上，被当成「没设计过的临时角色」走 `provisionVoiceForName`，声音描述是模板句「请根据角色名「圆圆」推断…」；模板句会被打分函数当成空描述，于是默认「女 + 青年 + 配角」→ `f_young_extra`（参考音色 `faccba1a…`，青年女配），日志为 `[fish] provision 圆圆: slot=f_young_extra by=fallback`。即：不是 AI 选错槽，而是这个角色根本没走 AI 选槽，走的是兜底默认值。根子上的小毛病是「说话人名字（圆圆）和设计好的角色名（陈圆圆）不一致时会被当成两个人」——这条还没改，只是查清楚了。
+12. **修好了键盘和手柄翻页没反应**（2026-12-18 下午，只改 `app/[locale]/play/page.tsx`）：
+    - 键盘：原来键盘监听只依赖「全屏/演示模式」两个状态，回调里用的还是页面第一次渲染时的 `onAdvance/onRetreat`，那时候 `phase` 还是加载中，所以每次都被 `if (phase !== "ready") return` 拦掉。现在键盘和手柄统一走 `onAdvanceRef/onRetreatRef`，每次渲染后更新为最新函数；按住方向键时忽略系统连发，一次按键只翻一页。
+    - 手柄：原来只有按住超过 0.4 秒才第一次触发，轻按 A/B 完全没反应；而且「十字键右/左」读的是左摇杆的轴 `axes[0]`，真正的十字键是 `buttons[15]/buttons[14]`。现在按下那一刻立刻翻一页，按住 0.4 秒后才每 0.15 秒连发；A/B、十字键左右、左摇杆左右都认。加载未完成时清空按住状态，避免误连发。
+    - 回退：原来回退时 `currentBeatId` 变化会被「记录走过句子」的副作用再追加一次，导致回退一句后记录变成「…b2,b1」，再按回退又跳回 b2，来回弹。现在把走过句子当路径栈，回退时退掉当前句并把 `session` 里最后一幕的 `visitedBeatIds` 一起截短；回退后旧分支不会留在上下文里，再往前翻会重新记上。
+    - 验证：`pnpm typecheck` 通过。**没有实际手柄和真实浏览器环境复测**；如果还不行，先看浏览器 Console 有没有红色报错，再确认手柄在系统里能被识别、页面保持焦点。
+    - 注意：改这个 effect 的依赖数组时踩了热更新的坑——依赖从 2 个临时加到 6 个，浏览器里立刻报 `The final argument passed to useEffect changed size between renders`。已经改回原来的 2 个依赖（`[togglePresentation, presentation]`），不再加弹窗守卫；改完代码后页面要刷新一次（F5）才会恢复正常。
+13. **修好刷新后角色 Fish 配音退化成 `by=fallback`**（2026-12-18 下午）：
+    - 现象：陈然然开头是 `[fish] provision 陈然然: slot=f_teen_lead by=llm ref=7a5e2b09…`，键盘/手柄修复引发热更新报错并 F5 后，日志变成每句一次 `slot=f_teen_extra by=fallback ref=7a5e2b09…`。
+    - 原因：换场景合并角色时，`lib/engine/director.ts` 的 `mergeCharacters` 和 `lib/engineClient.ts` 的 `mergeCharactersPreserveVoice` 只保留了 `voice`，漏了 `fishSlot` / `stepfunVoiceId`；而存档前 `stripSessionVoices` 又会删掉整个 `voice`。刷新后只剩声音描述，Fish 只能按关键词兜底猜槽位。**不是网络问题，也不是键盘/手柄代码直接弄坏了配音**，是 F5 暴露了早就存在的丢槽位 bug。
+    - 修法一：两处合并都补上 `fishSlot: 新值 ?? 旧值`、`stepfunVoiceId: 新值 ?? 旧值`。`pnpm typecheck` 通过。
+    - 实测：直接调 Fish `/v1/tts`，旁白参考音返回 200、68,127 字节 MP3（约 4.1 秒）；陈然然参考音返回 200、35,526 字节 MP3（约 2.2 秒）。日志 05:13:35 起已恢复 `slot=f_teen_lead by=llm`，39 条合成全部成功（0.8～6.35 秒），无报错。
+    - 第二次复发（16:17 整页刷新后再次 fallback）：存档里其实还有 `fishSlot=f_teen_lead`，但页面刚刷新时 `/api/tts-provider` 的探测还没返回，`serverProvider` 是 `null`，`fetchBeatAudio` 走了「未知服务商」分支，请求体里只带了 `voice`、`stepfunVoiceId`、`voiceDescription`，**漏了 `fishSlot`**。服务端收不到槽位，只能按描述兜底。热更新时探测结果还在内存里，所以之前看起来恢复了。
+    - 修法二：`app/[locale]/play/page.tsx` 的 `runServerSynth` 请求体改成**每个分支都带** `fishSlot`、`stepfunVoiceId`、`voiceDescription`、`characterName`；只有体积大的小米 `voice` 才按探测结果决定发不发。`pnpm typecheck` 通过；开发服务器实际下发的页面脚本已确认包含新逻辑。
+    - 验证：用存档里的 `fishSlot=f_teen_lead` 调 `/api/beat-audio`，返回 200、`audio/mpeg`、122,462 字节；日志 `05:37:05 [fish] provision 陈然然: slot=f_teen_lead by=llm ref=7a5e2b09…`、`05:37:10 [voice b8] synth=5076ms fishSlot=f_teen_lead ref=7a5e2b09`。**浏览器里刷新后的端到端效果还没亲眼确认，需要刷新一次游戏页再看日志。**
+    - 说明：`f_teen_lead` 和 `f_teen_extra` 默认参考音都是 `7a5e2b09b46e4d3680eddbe04380339f`，所以即使 fallback，实际音色也没变。详细记录见 `历史/InfiPlotHANDOFF-2026-12-18-2.md` 和 `历史/InfiPlotHANDOFF-2026-12-18-3.md`。
+
+14. **给玩家自己的台词加配音**（2026-12-18 傍晚）：
+    - 原因：游戏一直是「第二人称」写法，玩家的话统一记成 `"你"`，而配音只从 `characters` 里找说话人，所以玩家台词永远没声音。用户要求按自己扮演的人物判断音色。
+    - 做法：新增 `Session.playerVoice`（`{ voiceDescription, fishSlot?, stepfunVoiceId?, voice? }`），和角色列表完全分开，玩家仍然不进 `characters`、不生成立绘。`lib/engine/agents/playerVoice.ts` 的 `designPlayerVoice()` 让文字模型从 `StoryState.protagonist` + `worldSetting` 推断性别、年龄、主角身份（明确禁止拿界面昵称「土豆」当依据），Fish 只选 `_lead` 主角槽，StepFun 选预置音色；没有配置配音时直接跳过。
+    - 什么时候生成：`directScene()` 末尾，只有这一局还没有 `playerVoice` 时才调用一次，结果通过 `SceneResponse.playerVoice` / `StartResponse.playerVoice` 回给前端。旧存档没有这个字段的，由新路由 `POST /api/player-voice` 在页面打开时补一次，每局只试一次。
+    - 前端：`isPlayerSpeaker()` 把 `"你"` 和 `session.playerName` 都认成玩家；`playerVoiceSpeaker()` 把档案包成一个临时「说话人」交给 `fetchBeatAudio`。Fish 的 `voice` 故意不发，只发 `fishSlot`，让服务端重新 provision；如果旧档案没有槽位或误存了 `_extra`，客户端用 `pickFishSlot(..., { lead: true })` 兜底成主角槽。
+    - 存档：`stripSessionVoices()` 保留 `playerVoice` 但剥掉体积大的 `voice`；预取、开局、换场景都带着 `playerVoice` 走。自动存档指纹也把 `playerVoice` 算进去，避免补到音色后不保存。
+    - 踩坑：第一次写正则时把中年档写成 `middle`，而真实槽位是 `mid`，导致合法的 `m_mid_lead` 被丢掉、回退成 `m_mid_extra`；改成 `mid` 后正常。另一个坑是旧存档里已经写进了「没有 fishSlot」的档案，所以客户端必须保留 `pickFishSlot(..., { lead: true })` 兜底，不能只信存档。
+     - 验证：`pnpm typecheck` 通过；`POST /api/player-voice` 返回 `fishSlot:"m_mid_lead"`、参考音 `59cb5986…`；`POST /api/beat-audio` 玩家台词返回 200、`audio/mpeg` 42,213 字节；真实页面日志出现 `[fish] provision player: slot=m_mid_lead by=llm`，随后 `[voice b12] synth=4149ms fishSlot=m_mid_lead`、b9/b6/b15/b18 等玩家台词都成功合成。**BYO 小米配音那条路没有单独复测。**
+
+15. **修复旧小米 BYO 设置造成逐句混用音色**（2026-12-18 晚上）
+     - 现象：同一角色只有个别台词音色不一致。浏览器的 `infiplot:tts` 里仍保存有效的小米自带配音设置；旧逻辑每句先用小米，某句失败才静默转 Fish，所以同一场景可混用两家声音。
+     - 修复：`getTtsProvider()` 即使有浏览器自带配音设置也会探测服务器真实服务商；游戏页等探测结果返回后再开始首批小米配音。服务器是 Fish 时整局改走服务器 Fish，保留原有设置但不采用；其他服务商仍可用自带小米。小米自带配音选中时，单句失败不再偷偷换另一家声音，改为静音并记入失败提示计数。
+     - 验证：本轮 `pnpm typecheck` 通过。刷新游戏页后的真实端到端声音一致性仍待确认。此次只修调用路径，未删除浏览器保存的小米设置，也未记录/显示密钥。
+     - 语音合成结果只保存在当前页面内存中，不随故事自动存档；服务器日志记录合成槽位/参考音和结果，不保存音频本体。刷新页面会重新按当前 provider 合成，不需要关闭整个游戏服务。
 
 ## 六、踩过的坑（很重要）
 
@@ -165,6 +195,25 @@ git status            # 看改了哪些文件
     → 修复：`lib/engine/director.ts` 在孤儿说话人兜底之前做两步规范化：① 把 `speaker === session.playerName` 的台词改回 `"你"`，并从 `activeCharacters` 去掉玩家名；② 说话人是某个已设计角色名的唯一前缀/后缀（如「圆圆」对「陈圆圆」）时，改写为正式角色名，复用已设计好的音色，不再另建孤儿音色。
     → 已验证：带 `clientTts:true` 调 `/api/start`（短测试故事），日志显示 `fishSlot llm="m_young_lead" valid=true`、`[fish] provision 顾言: slot=m_young_lead by=llm`，说明 LLM 选槽位已生效。
     → 「土豆」是设置里的「玩家名字」：`components/PlayCanvas.tsx:249-250` 把说话人为 `"你"` 的台词署名换成玩家名字；玩家自己的台词本来就不配音（不给「你」生成立绘/配音是项目约定）。在设置里清空玩家名字就显示回「你」，填「陈立」就显示陈立。
+
+12. **键盘/手柄翻页不生效的坑**（2026-12-18）
+    → 键盘监听 effect 的依赖数组里没放 `onAdvance/onRetreat`（这两个函数每次渲染都是新的），回调一直拿着首次渲染时 `phase="loading-first"` 的旧闭包，所以永远提前 return。凡是在长生命周期监听（`keydown`、`requestAnimationFrame`、定时器）里调用随渲染变化的函数，都要用 ref 取最新版，或者把依赖补全。
+    → 手柄轮询不能用 `axes[0]` 当十字键（那是左摇杆）；标准映射十字键是 `buttons[14]` 左、`buttons[15]` 右。另外边沿触发要「按下的那一帧立刻响应」，不能只等长按计时器。
+    → `visitedBeatsRef` 既是「本幕走过的主路径」（会写进 `session.history[].visitedBeatIds` 给后续剧情当上下文），又被用来回退。回退时如果直接 `setCurrentBeatId(上一句)`，记录副作用会把上一句再追加一遍，变成来回弹。回退必须同时把路径栈截短并同步写回 session。
+    → 开发模式下改 `useEffect` 的依赖数组长度，热更新会让 React 直接报错（`The final argument passed to useEffect changed size between renders`），页面会白屏/失效；刷新一次页面即可。改依赖时尽量保持数组长度不变。
+
+13. **刷新后角色音色退化，日志 `by=fallback`（2026-12-18）**
+    → 不一定是 AI 没选好或网络差。先看日志里同一角色在刷新前是不是 `by=llm`：如果是，多半是中途某个合并函数把 `fishSlot` / `stepfunVoiceId` 丢了。凡是「合并新旧角色」的地方，除了 `voice`、立绘，还要保留这两个轻量选择字段。
+    → `voice` 对象很大（小米带参考音频），存档前会删掉；`fishSlot` 很小，必须留下，刷新后服务器靠它重新登记 Fish 音色。
+    → 另一个容易漏的点：游戏页刚打开时「服务器用哪家配音」的探测是异步的。`fetchBeatAudio` 发请求时不能只在「已确认是 Fish」的分支里带 `fishSlot`，否则首句音频会赶在探测返回前发出、走错分支而 fallback。轻量的 `fishSlot` / `stepfunVoiceId` / `voiceDescription` 应该每个分支都带，只把很大的 `voice` 交给探测结果决定。
+
+## 九、修改历史
+
+- 2026-12-18：修好键盘和手柄翻页没反应、回退来回弹；只改 `app/[locale]/play/page.tsx`，`pnpm typecheck` 通过。详见 `历史/InfiPlotHANDOFF-2026-12-18.md`。
+- 2026-12-18：修好换场景/刷新后角色 Fish 音色槽位丢失导致每句都 `by=fallback`；改 `lib/engine/director.ts`、`lib/engineClient.ts`，`pnpm typecheck` 通过，并实测 Fish 合成正常。详见 `历史/InfiPlotHANDOFF-2026-12-18-2.md`。
+- 2026-12-18：补修整页刷新后首句配音仍偶发 `by=fallback` 的问题——刷新时配音服务商探测未返回，`fetchBeatAudio` 走错分支没带 `fishSlot`；改为所有分支都带轻量音色字段。改 `app/[locale]/play/page.tsx`，`pnpm typecheck` 通过，实测带槽位请求 Fish 返回 200 且 `by=llm`。详见 `历史/InfiPlotHANDOFF-2026-12-18-3.md`。
+- 2026-12-18：给玩家自己的台词加配音——新增 `Session.playerVoice`、`designPlayerVoice`、`POST /api/player-voice` 和页面端玩家说话人识别；按主角设定选 Fish 主角槽/StepFun 预置音色，旧存档自动补一次。改 `lib/types/index.ts`、`lib/engine/prompts.ts`、`lib/engine/director.ts`、`lib/engine/orchestrator.ts`、`lib/engine/index.ts`、`lib/engine/agents/playerVoice.ts`、`lib/engineClient.ts`、`lib/persistence/sessionSlim.ts`、`lib/tts-client/index.ts`、`app/[locale]/play/page.tsx`、`app/api/player-voice/route.ts`、`AGENTS.md`；`pnpm typecheck` 通过，真实页面日志已出现玩家 `by=llm` 合成成功。详见 `历史/InfiPlotHANDOFF-2026-12-18-4.md`。
+- 2026-12-18：修复旧小米 BYO 配置与服务器 Fish 按台词逐句切换，改为 Fish 服务器整局优先，并阻止 BYO 单句失败后跨服务商兜底；未删除保存的设置。验证见 `历史/InfiPlotHANDOFF-2026-12-18-5.md`。
 
 ## 七、怎么退回上一版
 

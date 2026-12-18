@@ -8,6 +8,7 @@ import type {
   EngineConfig,
   InsertBeatMulti,
   InsertBeatPartial,
+  PlayerVoiceProfile,
   ProviderConfig,
   Scene,
   SceneStreamEvent,
@@ -26,6 +27,7 @@ import {
 } from "./agents/characterDesigner";
 import { runCinematographer } from "./agents/cinematographer";
 import { runPainter } from "./agents/painter";
+import { designPlayerVoice } from "./agents/playerVoice";
 import type { WriterBeatsOutput } from "./agents/writer";
 import {
   coercePlanFromRaw,
@@ -99,6 +101,14 @@ export function mergeCharacters(
     byName.set(u.name, {
       ...u,
       voice: u.voice ?? prev.voice,
+      // The voice selector (Fish slot / StepFun preset id) is part of the
+      // provisioned resource too. The first merge after card design only
+      // carries name/descriptions, so without these two lines a known
+      // character loses its saved slot on the next scene — and after a reload
+      // (where the bulky `voice` was slimmed out of IndexedDB) the server has
+      // nothing left to re-provision from except the keyword fallback.
+      fishSlot: u.fishSlot ?? prev.fishSlot,
+      stepfunVoiceId: u.stepfunVoiceId ?? prev.stepfunVoiceId,
       visualDescription: u.visualDescription ?? prev.visualDescription,
       basePortraitUrl: u.basePortraitUrl ?? prev.basePortraitUrl,
       basePortraitUuid: u.basePortraitUuid ?? prev.basePortraitUuid,
@@ -169,6 +179,8 @@ export type SceneResult = {
   sceneImageUrl: string;
   characters: Character[];
   storyState: StoryState;
+  /** Set only when this call newly designed the player's voice profile. */
+  playerVoice?: PlayerVoiceProfile;
 };
 
 // Absolute-worst-case plan when the stream produced no usable <plan> at all
@@ -630,9 +642,23 @@ export async function directScene(
     beatsOut.storyStatePatch,
   );
 
+  // The player's own voice ("你") is designed once per story from the role
+  // they play. Only a newly designed profile is returned; an existing one
+  // stays on the client and is never echoed back.
+  const hadPlayerVoice = !!session.playerVoice;
+  const playerVoice = hadPlayerVoice
+    ? undefined
+    : await designPlayerVoice(config, session, storyState);
+
   tlog("[directScene] TOTAL", tTotal);
 
-  return { scene, sceneImageUrl: painted.imageUrl, characters, storyState };
+  return {
+    scene,
+    sceneImageUrl: painted.imageUrl,
+    characters,
+    storyState,
+    ...(playerVoice ? { playerVoice } : {}),
+  };
 }
 
 // ──────────────────────────────────────────────────────────────────────

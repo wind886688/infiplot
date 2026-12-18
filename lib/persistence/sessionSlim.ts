@@ -15,9 +15,21 @@ import type { Session } from "@infiplot/types";
  *  fields). The field is destructured out so it's ABSENT from the result rather
  *  than serialized as `undefined`. Tolerates a missing `characters` array. */
 export function stripSessionVoices(session: Session): Session {
+  const characters = (session.characters ?? []).map(
+    ({ voice: _voice, ...rest }) => rest,
+  );
+  if (!session.playerVoice) {
+    return { ...session, characters };
+  }
+  // The player's own voice is bulky on Xiaomi (referenceAudioBase64) and tiny
+  // on Fish/StepFun; strip it like Character.voice but keep the lightweight
+  // selectors (fishSlot / stepfunVoiceId / voiceDescription) so the next
+  // /api/beat-audio can re-provision the same timbre after a reload.
+  const { voice: _playerVoice, ...playerRest } = session.playerVoice;
   return {
     ...session,
-    characters: (session.characters ?? []).map(({ voice: _voice, ...rest }) => rest),
+    characters,
+    playerVoice: playerRest,
   };
 }
 

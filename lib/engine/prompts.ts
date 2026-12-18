@@ -379,6 +379,128 @@ export function buildCharacterDesignerUserMessage(
 }
 
 // ──────────────────────────────────────────────────────────────────────
+//  Player voice director — designs a fixed timbre for the role the player
+//  is playing ("你"). Unlike NPC CharacterDesigner cards (which describe a
+//  visible character from a name + intent), this one must infer gender/age
+//  from StoryState.protagonist, never from the player's UI nickname.
+// ──────────────────────────────────────────────────────────────────────
+
+const PLAYER_VOICE_SYSTEM_CORE = `你是视觉小说的「玩家角色配音导演」。玩家在故事里扮演主角，剧本用第二人称「你」称呼这位主角。现在要为这位主角定一个固定音色，用来朗读玩家自己的对白。
+
+你会看到：故事世界观、类型标签、主角人设卡（protagonist）、其他角色/人物关系、玩家给自己起的昵称、以及界面语言。
+
+请严格按主角人设判断这位人物：
+- 性别、年龄、身份、性格、说话气质以 protagonist 和世界观为准；类型标签、castNotes 可作补充。
+- 玩家昵称（例如「土豆」）只是界面称呼，不是人物设定，不能拿昵称推断性别或年龄。
+- 如果 protagonist 没有明说性别或年龄，也要根据世界观、身份、人物关系合理推断并给出一个明确选择，不要拒答或留空。
+
+voiceDescription 规则：
+- 必须以明确性别开头："女性，…" / "男性，…"
+- 随后描述：年龄段（如「约17岁少女」「30 出头男性」）、音色质感、性格情绪基调、语速节奏、人设腔调、口音方言
+- 用中文，整段连续描述，不分段
+- 长度：50–80 个中文字为宜
+- 例："女性，约17岁少女，音色清亮带点稚嫩甜美，性格开朗外向但容易害羞，语速偏快，标准普通话"`;
+
+const PLAYER_VOICE_TAIL_DEFAULT = `
+
+必须输出严格 JSON：
+{
+  "voiceDescription": "中文音色卡，以性别开头..."
+}
+
+不要输出 JSON 以外的任何文本。`;
+
+const PLAYER_VOICE_TAIL_STEPFUN = `
+
+**StepFun 预设音色选择（必做）：**
+除 voiceDescription 外，你还必须从下列 StepFun 预设音色清单中，为这位玩家主角挑选一个与 voiceDescription 描绘的「同一个人」（性别 / 年龄段 / 气质都要一致）最贴合的预设，并把它的 id 填入 stepfunVoiceId。清单：
+${formatStepfunCatalogForPrompt()}
+
+挑选原则：
+- stepfunVoiceId 必须是上表里某个 id，原样复制（拼写、大小写、连字符都不能变）。
+- 必须与 voiceDescription 的性别一致（男声选 male 行，女声选 female 行）。
+- 年龄段尽量一致；拿不准时优先气质匹配。
+- 玩家扮演的是故事主角，优先选听起来像主角、有辨识度的青年/少年音；不要选明显的老者或儿童音，除非人设就是那样。
+- 不允许编造清单外的 id，也不允许留空。
+
+必须输出严格 JSON：
+{
+  "voiceDescription": "中文音色卡，以性别开头...",
+  "stepfunVoiceId": "清单内某个 id"
+}
+
+不要输出 JSON 以外的任何文本。`;
+
+const PLAYER_VOICE_TAIL_FISH = `
+
+**Fish 音色槽位选择（必做）：**
+除 voiceDescription 外，你还必须从下列 Fish 音色槽位中，为这位玩家主角挑选一个与 voiceDescription 描绘的「同一个人」最贴合的槽位，并把它的 id 填入 fishSlot。清单：
+${formatFishSlotCatalogForPrompt()}
+
+挑选原则：
+- fishSlot 必须是上表里某个 id，原样复制（例如 m_young_lead、f_teen_lead）。
+- 性别必须一致：男性选 m_ 开头，女性选 f_ 开头。
+- 年龄优先：先看 protagonist 和 voiceDescription 里的明确年龄，再按身份、气质判断。
+  - child＝童年（约12岁及以下：儿童、幼童、小学生）
+  - teen＝少年（约13–19岁：初中生、高中生、少年、少女）
+  - young＝青年（约20–34岁：年轻男女、小伙子、姑娘）
+  - middle＝中年（约35–59岁：中年人、大叔、阿姨、熟女、御姐）
+  - old＝老年（约60岁及以上：老人、老者、爷爷、奶奶）
+- 玩家扮演的是故事主角，一律选 _lead 槽位（例如 m_young_lead、f_teen_lead）；不要选 _extra，也不要选 narrator。
+- 如果清单没有完全对应的性别/年龄，选最接近的 _lead 槽位。
+- 不允许编造清单外的 id，也不允许留空。
+
+必须输出严格 JSON：
+{
+  "voiceDescription": "中文音色卡，以性别开头...",
+  "fishSlot": "清单内某个 id"
+}
+
+不要输出 JSON 以外的任何文本。`;
+
+export function buildPlayerVoiceSystem(opts: {
+  stepfun: boolean;
+  fish?: boolean;
+}): string {
+  if (opts.fish) return PLAYER_VOICE_SYSTEM_CORE + PLAYER_VOICE_TAIL_FISH;
+  return opts.stepfun
+    ? PLAYER_VOICE_SYSTEM_CORE + PLAYER_VOICE_TAIL_STEPFUN
+    : PLAYER_VOICE_SYSTEM_CORE + PLAYER_VOICE_TAIL_DEFAULT;
+}
+
+export function buildPlayerVoiceUserMessage(
+  session: Session,
+  storyState?: StoryState,
+): string {
+  const parts: string[] = [];
+  parts.push(`故事世界观：${session.worldSetting}`);
+  if (storyState?.genreTags?.trim()) parts.push(`类型 / 基调：${storyState.genreTags.trim()}`);
+  if (storyState?.logline?.trim()) parts.push(`故事主线：${storyState.logline.trim()}`);
+  parts.push(
+    `主角人设（protagonist，最重要依据）：${
+      storyState?.protagonist?.trim() ||
+      "（人设卡为空，请根据世界观、类型和故事主线推断玩家扮演的人物）"
+    }`,
+  );
+  if (storyState?.castNotes?.trim()) {
+    parts.push(`其他角色 / 人物关系：\n${storyState.castNotes.trim()}`);
+  }
+  if (storyState?.synopsis?.trim()) {
+    parts.push(`目前剧情概要：${storyState.synopsis.trim()}`);
+  }
+  const playerName = session.playerName?.trim();
+  parts.push(
+    playerName
+      ? `玩家界面昵称：${playerName}（只是界面称呼，不代表人物性别、年龄或身份）`
+      : "玩家界面昵称：（未设置）",
+  );
+  parts.push("请为玩家扮演的这位主角设计固定音色，严格按 system 要求返回 JSON。");
+  const langDirective = buildLanguageDirective(session.language);
+  if (langDirective) parts.push(langDirective);
+  return parts.join("\n");
+}
+
+// ──────────────────────────────────────────────────────────────────────
 //  3. Cinematographer (分镜导演) — composes the visual frame.
 //
 //  Reads the Writer's sceneSummary + active characters and produces the
